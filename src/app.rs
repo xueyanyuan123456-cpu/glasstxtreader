@@ -1,4 +1,4 @@
-//! glasstxtreader build 1: borderless Win32 window, D3D11 + D2D +
+//! glasstxtreader build 2: borderless Win32 window, D3D11 + D2D +
 //! DirectComposition single composition swap chain, DirectWrite text.
 //! Layout follows Apple HIG Layout (content first, 8pt spacing rhythm,
 //! clear hierarchy, >=44pt targets where practical, safe margins);
@@ -34,12 +34,13 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Vector2;
 
-pub const BUILD: u32 = 1;
+pub const BUILD: u32 = 2;
 const WM_APP_SEARCH: u32 = WM_APP + 1;
 const WM_APP_EDIT_KEY: u32 = WM_APP + 2;
 const TIMER_SAVE: usize = 1;
 const TIMER_SEARCH_DEBOUNCE: usize = 2;
 const TIMER_FRAME: usize = 3;
+const EM_SETCUEBANNER: u32 = 0x1501;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -51,7 +52,7 @@ fn col(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 fn ink(a: f32) -> D2D1_COLOR_F {
-    col(0.06, 0.19, 0.21, a)
+    col(0.10, 0.13, 0.16, a)
 }
 fn white(a: f32) -> D2D1_COLOR_F {
     col(1.0, 1.0, 1.0, a)
@@ -100,7 +101,9 @@ enum Hit {
     ThemeWhite,
     ThemeTeal,
     Reflow,
-    AnimBg,
+    SidebarToggle,
+    SortBtn,
+    EncodingBtn,
     SearchBtn,
     MinBtn,
     MaxBtn,
@@ -118,6 +121,9 @@ enum Hit {
     FieldMinus,
     FieldPlus,
     FieldToggle(usize),
+    FieldEdit(usize),
+    SearchPanel,
+    SearchCollapse,
 }
 
 #[derive(Clone)]
@@ -127,6 +133,8 @@ struct Entry {
     path: PathBuf,
     size: u64,
     mtime_text: String,
+    mtime: Option<std::time::SystemTime>,
+    ctime: Option<std::time::SystemTime>,
 }
 
 #[derive(Clone, Copy)]
@@ -137,6 +145,7 @@ struct Row {
 }
 
 struct Layout {
+    sidebar_visible: bool,
     sidebar: Rect,
     splitter: Rect,
     toolbar: Rect,
@@ -160,7 +169,6 @@ pub struct App {
     height: f32,
     scale: f32,
     needs_redraw: bool,
-    start_time: Instant,
     last_frame: Instant,
     // document
     folder: PathBuf,
@@ -202,6 +210,13 @@ pub struct App {
     search_cache: HashMap<String, Vec<Match>>,
     edit_brush: HBRUSH,
     formats_cache: Option<(u32, TextFormats)>,
+    sidebar_visible: bool,
+    search_collapsed: bool,
+    toast: Option<(String, Instant)>,
+    font_collection: Option<IDWriteFontCollection>,
+    layout_cache: HashMap<(usize, usize, usize, u32), IDWriteTextLayout>,
+    brush_cache: std::cell::RefCell<HashMap<u32, ID2D1SolidColorBrush>>,
+    glass_brush_cache: std::cell::RefCell<HashMap<u32, ID2D1LinearGradientBrush>>,
 }
 
 #[derive(Clone)]
@@ -228,16 +243,31 @@ impl App {
     }
 
     fn layout(&self) -> Layout {
+        // HIG Layout: content first; chrome collapses/wraps instead of
+        // squeezing. Sidebar auto-collapses on narrow windows, the
+        // toolbar wraps to a second row, reading card keeps a floor.
         let gap = self.s(14.0);
-        let side_w = (self.settings.side_w * self.scale).clamp(self.s(190.0), self.width * 0.6);
-        let sidebar = Rect::new(gap, gap, side_w, (self.height - gap * 2.0).max(50.0));
-        let splitter = Rect::new(gap + side_w, 0.0, gap, self.height);
-        let toolbar = Rect::new(
-            gap * 2.0 + side_w,
-            gap,
-            (self.width - gap * 3.0 - side_w).max(120.0),
-            self.s(56.0),
-        );
+        let sidebar_visible = self.sidebar_visible && self.width >= self.s(700.0);
+        let side_w = if sidebar_visible {
+            (self.settings.side_w * self.scale)
+                .clamp(self.s(190.0), (self.width * 0.45).min(self.s(560.0)))
+        } else {
+            0.0
+        };
+        let sidebar = if sidebar_visible {
+            Rect::new(gap, gap, side_w, (self.height - gap * 2.0).max(50.0))
+        } else {
+            Rect::new(-10000.0, gap, 0.0, 0.0)
+        };
+        let splitter = if sidebar_visible {
+            Rect::new(gap + side_w, 0.0, gap, self.height)
+        } else {
+            Rect::new(-10000.0, 0.0, 0.0, 0.0)
+        };
+        let content_x = if sidebar_visible { gap * 2.0 + side_w } else { gap };
+        let toolbar_w = (self.width - content_x - gap).max(self.s(280.0));
+        let toolbar_h = if toolbar_w < self.s(900.0) { self.s(100.0) } else { self.s(56.0) };
+        let toolbar = Rect::new(content_x, gap, toolbar_w, toolbar_h);
         let card = Rect::new(
             toolbar.x,
             toolbar.bottom() + self.s(10.0),
@@ -248,17 +278,20 @@ impl App {
         let sidebar_list = Rect::new(
             sidebar.x + self.s(14.0),
             sidebar.y + head_h,
-            sidebar.w - self.s(28.0),
+            (sidebar.w - self.s(28.0)).max(0.0),
             (sidebar.h - head_h - self.s(14.0)).max(30.0),
         );
-        let sp_w = self.s(470.0).min(card.w - self.s(24.0)).max(self.s(300.0));
+        let sp_w = self
+            .s(470.0)
+            .min(card.w - self.s(24.0))
+            .max(self.s(260.0).min(card.w - self.s(16.0)));
         let search_panel = Rect::new(
             card.right() - sp_w - self.s(16.0),
             card.y + self.s(16.0),
             sp_w,
-            self.s(430.0).min(card.h - self.s(32.0)).max(self.s(260.0)),
+            self.s(430.0).min(card.h - self.s(32.0)).max(self.s(260.0).min(card.h - self.s(16.0))),
         );
-        Layout { sidebar, splitter, toolbar, card, sidebar_list, search_panel }
+        Layout { sidebar_visible, sidebar, splitter, toolbar, card, sidebar_list, search_panel }
     }
 
     fn row_h(&self) -> f32 {
@@ -407,7 +440,7 @@ impl App {
                 let Ok(ft) = e.file_type() else { continue };
                 let name = e.file_name().to_string_lossy().into_owned();
                 if ft.is_dir() {
-                    self.entries.push(Entry { is_dir: true, name, path, size: 0, mtime_text: String::new() });
+                    self.entries.push(Entry { is_dir: true, name, path, size: 0, mtime_text: String::new(), mtime: None, ctime: None });
                 } else if ft.is_file() && name.to_lowercase().ends_with(".txt") {
                     let md = e.metadata().ok();
                     self.entries.push(Entry {
@@ -415,23 +448,14 @@ impl App {
                         name,
                         path,
                         size: md.as_ref().map(|m| m.len()).unwrap_or(0),
-                        mtime_text: mtime_text(md.and_then(|m| m.modified().ok())),
+                        mtime_text: mtime_text(md.as_ref().and_then(|m| m.modified().ok())),
+                        mtime: md.as_ref().and_then(|m| m.modified().ok()),
+                        ctime: md.as_ref().and_then(|m| m.created().ok()),
                     });
                 }
             }
         }
-        self.entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => textlogic::natural_cmp(&a.name, &b.name),
-        });
-        self.files = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| !e.is_dir)
-            .map(|(i, _)| i)
-            .collect();
+        self.sort_entries();
         self.sidebar_scroll = 0.0;
         self.sidebar_target = 0.0;
         self.current_index = None;
@@ -459,12 +483,84 @@ impl App {
         self.schedule_save();
     }
 
+    fn sort_entries(&mut self) {
+        let key = self.settings.sort_key.clone();
+        let desc = self.settings.sort_desc;
+        self.entries.sort_by(|a, b| {
+            match (a.is_dir, b.is_dir) {
+                (true, false) => return std::cmp::Ordering::Less,
+                (false, true) => return std::cmp::Ordering::Greater,
+                _ => {}
+            }
+            let ord = match key.as_str() {
+                "modified" => a.mtime.cmp(&b.mtime),
+                "created" => a.ctime.cmp(&b.ctime),
+                "size" => a.size.cmp(&b.size),
+                _ => textlogic::natural_cmp(&a.name, &b.name),
+            };
+            let ord = if ord == std::cmp::Ordering::Equal {
+                textlogic::natural_cmp(&a.name, &b.name)
+            } else {
+                ord
+            };
+            if desc { ord.reverse() } else { ord }
+        });
+        self.files = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.is_dir)
+            .map(|(i, _)| i)
+            .collect();
+        if !self.current_path.as_os_str().is_empty() {
+            self.current_index = self
+                .files
+                .iter()
+                .position(|&ei| self.entries[ei].path == self.current_path);
+        }
+    }
+
+    fn sort_label(&self) -> &'static str {
+        match self.settings.sort_key.as_str() {
+            "modified" => "修改时间",
+            "created" => "创建时间",
+            "size" => "文件大小",
+            _ => "自然排序",
+        }
+    }
+
+    fn encoding_label(&self) -> &'static str {
+        match self.settings.encoding.as_str() {
+            "utf-8" => "UTF-8",
+            "gb18030" => "GB18030",
+            "big5" => "Big5",
+            "shift-jis" => "Shift-JIS",
+            "euc-kr" => "EUC-KR",
+            "utf-16" => "UTF-16",
+            "windows-1252" => "cp1252",
+            _ => "自动",
+        }
+    }
+
     fn open_index(&mut self, idx: usize, start_line: Option<usize>) {
         if idx >= self.files.len() {
             return;
         }
         self.save_line_pos();
         let path = self.entries[self.files[idx]].path.clone();
+        if self.search_open
+            && self.settings.search_all_files
+            && !self.terms.is_empty()
+            && path != self.current_path
+            && !self.current_path.as_os_str().is_empty()
+        {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.toast = Some((name, Instant::now()));
+        }
+        self.layout_cache.clear();
         self.current_index = Some(idx);
         self.current_path = path.clone();
         self.current_match_line = None;
@@ -693,22 +789,57 @@ impl App {
     }
 
     fn show_search(&mut self) {
+        let restoring = self.search_collapsed;
         self.search_open = true;
+        self.search_collapsed = false;
         self.layout_search_edits();
         unsafe {
             for i in 0..6 {
                 let show = i < self.settings.search_fields;
-                let _ = ShowWindow(self.search_edits[i], if show { SW_SHOW } else { SW_HIDE });
+                if show {
+                    // Ordinary visible children above the (non-topmost)
+                    // DComp visual; HWND_TOP only orders siblings.
+                    let _ = SetWindowPos(
+                        self.search_edits[i],
+                        Some(HWND_TOP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                } else {
+                    let _ = ShowWindow(self.search_edits[i], SW_HIDE);
+                }
             }
             let _ = SetFocus(Some(self.search_edits[0]));
             SendMessageW(self.search_edits[0], EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
-        self.run_search();
+        // Restoring a collapsed panel keeps state as-is: no re-search,
+        // no jump. Only a fresh open runs the query.
+        if !restoring {
+            self.run_search();
+        }
+        self.needs_redraw = true;
+    }
+
+    fn collapse_search(&mut self) {
+        // Hide only: terms, matches and highlights are retained.
+        self.search_open = false;
+        self.search_collapsed = true;
+        unsafe {
+            for e in self.search_edits {
+                let _ = ShowWindow(e, SW_HIDE);
+            }
+            let _ = SetFocus(Some(self.hwnd));
+        }
+        self.schedule_save();
         self.needs_redraw = true;
     }
 
     fn close_search(&mut self) {
         self.search_open = false;
+        self.search_collapsed = false;
         if let Some(h) = self.search_handle.take() {
             h.cancel();
         }
@@ -1002,7 +1133,7 @@ impl App {
                 .dwrite
                 .CreateTextFormat(
                     PCWSTR(fam.as_ptr()),
-                    None,
+                    self.font_collection.as_ref(),
                     weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
@@ -1034,7 +1165,18 @@ impl App {
     }
 
     fn brush(&self, c: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
-        unsafe { self.d2d.CreateSolidColorBrush(&c, None).ok() }
+        // Cached: creating a brush per primitive per frame churns COM
+        // objects and font/brush resources on the scroll path.
+        let key = ((c.r * 255.0) as u32) << 24
+            | ((c.g * 255.0) as u32) << 16
+            | ((c.b * 255.0) as u32) << 8
+            | ((c.a * 255.0) as u32);
+        if let Some(b) = self.brush_cache.borrow().get(&key) {
+            return Some(b.clone());
+        }
+        let b = unsafe { self.d2d.CreateSolidColorBrush(&c, None).ok()? };
+        self.brush_cache.borrow_mut().insert(key, b.clone());
+        Some(b)
     }
 
     fn fill_rounded(&self, r: Rect, radius: f32, c: D2D1_COLOR_F) {
@@ -1072,38 +1214,70 @@ impl App {
     }
 
     fn glass_panel(&self, r: Rect, radius: f32) {
-        // Light liquid glass over the colorful backdrop: translucent
-        // white gradient, bright rim, inner shade line, top specular.
-        unsafe {
-            let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: white(0.52) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: white(0.28) },
-            ];
-            if let Ok(collection) = self.d2d.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT) {
-                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 { X: r.x, Y: r.y },
-                    endPoint: Vector2 { X: r.x, Y: r.bottom() },
-                };
-                if let Ok(brush) =
-                    self.d2d.CreateLinearGradientBrush(&props, None, &collection)
-                {
-                    self.d2d.FillRoundedRectangle(&rounded(r, radius), &brush);
+        self.glass_panel_alpha(r, radius, 0.58, 0.40);
+    }
+
+    fn glass_panel_strong(&self, r: Rect, radius: f32) {
+        // Search panel floats over body text: higher alpha keeps the
+        // glass look without text fighting through.
+        self.glass_panel_alpha(r, radius, 0.90, 0.82);
+    }
+
+    fn glass_panel_alpha(&self, r: Rect, radius: f32, a_top: f32, a_bottom: f32) {
+        // Transparent neutral glass, after GlassView-Player's latest:
+        // ONE tint gradient (sheen folded into the top stop), ONE
+        // concentric hairline. No colorful backdrop, no shader pass.
+        let key = ((a_top * 100.0) as u32) << 16 | ((a_bottom * 100.0) as u32);
+        let cached = self.glass_brush_cache.borrow().get(&key).cloned();
+        let brush = match cached {
+            Some(b) => Some(b),
+            None => unsafe {
+                let stops = [
+                    D2D1_GRADIENT_STOP { position: 0.0, color: white(a_top) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: white(a_bottom) },
+                ];
+                let made = self
+                    .d2d
+                    .CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT)
+                    .ok()
+                    .and_then(|collection| {
+                        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: Vector2 { X: 0.0, Y: 0.0 },
+                            endPoint: Vector2 { X: 0.0, Y: 1.0 },
+                        };
+                        self.d2d.CreateLinearGradientBrush(&props, None, &collection).ok()
+                    });
+                if let Some(b) = &made {
+                    self.glass_brush_cache.borrow_mut().insert(key, b.clone());
                 }
+                made
+            },
+        };
+        if let Some(brush) = brush {
+            unsafe {
+                brush.SetStartPoint(Vector2 { X: r.x, Y: r.y });
+                brush.SetEndPoint(Vector2 { X: r.x, Y: r.bottom() });
+                self.d2d.FillRoundedRectangle(&rounded(r, radius), &brush);
             }
+        } else {
+            self.fill_rounded(r, radius, white(a_bottom));
         }
-        self.stroke_rounded(r, radius, white(0.75), 1.2);
-        self.stroke_rounded(r.inset(1.5, 1.5), (radius - 1.5).max(1.0), col(0.0, 0.25, 0.3, 0.10), 1.0);
-        let hi = Rect::new(r.x + radius * 0.7, r.y + 1.5, (r.w - radius * 1.4).max(0.0), 2.0);
-        self.fill_rounded(hi, 1.0, white(0.65));
+        let inset = 0.5;
+        self.stroke_rounded(
+            r.inset(inset, inset),
+            (radius - inset).max(0.0),
+            white(0.70),
+            1.0,
+        );
     }
 
     fn pill(&self, r: Rect, label: &str, fmt: &IDWriteTextFormat, active: bool, hover: bool) {
         let a = if active {
-            0.88
+            0.92
         } else if hover {
-            0.72
+            0.78
         } else {
-            0.45
+            0.50
         };
         self.fill_rounded(r, r.h / 2.0, white(a));
         self.stroke_rounded(r, r.h / 2.0, white(0.85), 1.0);
@@ -1133,7 +1307,7 @@ impl App {
             };
             self.d2d.SetTarget(&bitmap);
             self.d2d.BeginDraw();
-            self.d2d.Clear(Some(&col(0.75, 0.90, 0.89, 1.0)));
+            self.d2d.Clear(Some(&col(0.90, 0.93, 0.95, 1.0)));
             self.draw_scene(&fmt);
             let _ = self.d2d.EndDraw(None, None);
             self.d2d.SetTarget(None::<&ID2D1Image>);
@@ -1143,64 +1317,22 @@ impl App {
     }
 
     fn draw_background(&self) {
-        // Colorful flowing backdrop (soft radial blobs = cheap blur look).
+        // Neutral backdrop only: a quiet vertical gradient so the
+        // transparent glass panels read as glass. No colorful blobs,
+        // no continuous animation (static = zero idle GPU).
         let (w, h) = (self.width, self.height);
         unsafe {
             let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: col(0.50, 0.85, 0.80, 1.0) },
-                D2D1_GRADIENT_STOP { position: 0.55, color: col(0.55, 0.72, 0.95, 1.0) },
-                D2D1_GRADIENT_STOP { position: 1.0, color: col(0.84, 0.67, 0.94, 1.0) },
+                D2D1_GRADIENT_STOP { position: 0.0, color: col(0.95, 0.97, 0.98, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: col(0.84, 0.89, 0.92, 1.0) },
             ];
             if let Ok(collection) = self.d2d.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT) {
                 let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                     startPoint: Vector2 { X: 0.0, Y: 0.0 },
-                    endPoint: Vector2 { X: w, Y: h },
+                    endPoint: Vector2 { X: 0.0, Y: h },
                 };
                 if let Ok(brush) = self.d2d.CreateLinearGradientBrush(&props, None, &collection) {
                     self.d2d.FillRectangle(&d2d_rect(Rect::new(0.0, 0.0, w, h)), &brush);
-                }
-            }
-        }
-        let t = if self.settings.anim_bg {
-            self.start_time.elapsed().as_secs_f32()
-        } else {
-            0.0
-        };
-        let blobs: [(f32, f32, f32, D2D1_COLOR_F, f32, f32); 4] = [
-            (0.72, 0.05, 0.42, col(1.0, 0.81, 0.44, 0.55), 0.20, 15.0),
-            (0.12, 0.78, 0.38, col(1.0, 0.56, 0.71, 0.50), 0.16, 17.0),
-            (0.85, 0.82, 0.40, col(0.37, 0.64, 1.0, 0.48), 0.18, 19.0),
-            (0.38, 0.02, 0.32, col(0.43, 0.91, 0.77, 0.50), 0.15, 13.0),
-        ];
-        for (i, (fx, fy, fr, c, amp, period)) in blobs.iter().enumerate() {
-            let phase = (t / period) * std::f32::consts::TAU;
-            let dx = if i % 2 == 0 { phase.sin() * amp * w } else { 0.0 };
-            let dy = if i % 2 == 1 { phase.sin() * amp * h } else { 0.0 };
-            let cx = fx * w + dx;
-            let cy = fy * h + dy;
-            let radius = fr * w.max(h) * 0.62;
-            unsafe {
-                let stops = [
-                    D2D1_GRADIENT_STOP { position: 0.0, color: *c },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: col(c.r, c.g, c.b, 0.0) },
-                ];
-                if let Ok(collection) = self.d2d.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT) {
-                    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                        center: Vector2 { X: cx, Y: cy },
-                        gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
-                        radiusX: radius,
-                        radiusY: radius,
-                    };
-                    if let Ok(brush) =
-                        self.d2d.CreateRadialGradientBrush(&props, None, &collection)
-                    {
-                        let e = D2D1_ELLIPSE {
-                            point: Vector2 { X: cx, Y: cy },
-                            radiusX: radius,
-                            radiusY: radius,
-                        };
-                        self.d2d.FillEllipse(&e, &brush);
-                    }
                 }
             }
         }
@@ -1211,6 +1343,9 @@ impl App {
 impl App {
     fn sidebar_buttons(&self) -> Vec<(Hit, Rect, String, bool)> {
         let lay = self.layout();
+        if !lay.sidebar_visible {
+            return Vec::new();
+        }
         let x = lay.sidebar.x + self.s(14.0);
         let w = lay.sidebar.w - self.s(28.0);
         let mut v = vec![(
@@ -1219,28 +1354,48 @@ impl App {
             "打开文件夹".to_string(),
             false,
         )];
+        let mut y = lay.sidebar.y + self.s(62.0);
         if self.folder.parent().is_some() && !self.folder.as_os_str().is_empty() {
             v.push((
                 Hit::Parent,
-                Rect::new(x, lay.sidebar.y + self.s(62.0), w, self.s(40.0)),
+                Rect::new(x, y, w, self.s(40.0)),
                 "← 上级文件夹".to_string(),
                 false,
             ));
+            y += self.s(48.0);
         }
+        v.push((
+            Hit::SortBtn,
+            Rect::new(x, y, w, self.s(40.0)),
+            format!(
+                "排序：{}{}",
+                self.sort_label(),
+                if self.settings.sort_desc { " ↓" } else { " ↑" }
+            ),
+            false,
+        ));
         v
     }
 
     fn toolbar_buttons(&self) -> Vec<(Hit, Rect, String, bool)> {
         let lay = self.layout();
         let t = lay.toolbar;
-        let y = t.y + (t.h - self.s(36.0)) / 2.0;
         let h = self.s(36.0);
-        let mut x = t.x + self.s(54.0); // room for the 字号 label
+        // Window buttons own the right end of the first row.
+        let right_limit = t.right() - self.s(12.0) - self.s(36.0) * 3.0 - self.s(8.0) * 3.0;
+        let mut row = 0usize;
+        let mut x = t.x + self.s(98.0); // sidebar toggle + 字号 label
         let mut v: Vec<(Hit, Rect, String, bool)> = Vec::new();
         macro_rules! push {
             ($hit:expr, $w:expr, $label:expr, $active:expr) => {{
-                v.push(($hit, Rect::new(x, y, self.s($w), h), $label, $active));
-                x += self.s($w) + self.s(8.0);
+                let bw = self.s($w);
+                if row == 0 && x + bw > right_limit && t.h > self.s(80.0) {
+                    row = 1;
+                    x = t.x + self.s(14.0);
+                }
+                let y = t.y + self.s(10.0) + row as f32 * self.s(44.0);
+                v.push(($hit, Rect::new(x, y, bw, h), $label, $active));
+                x += bw + self.s(8.0);
             }};
         }
         push!(Hit::FontMinus, 36.0, "−".into(), false);
@@ -1254,16 +1409,31 @@ impl App {
         push!(Hit::ThemeWhite, 36.0, "白".into(), self.settings.page_theme == "white");
         push!(Hit::ThemeTeal, 36.0, "青".into(), self.settings.page_theme == "teal");
         push!(Hit::Reflow, 84.0, "智能重排".into(), self.settings.reflow);
-        push!(Hit::AnimBg, 84.0, "流动背景".into(), self.settings.anim_bg);
-        push!(Hit::SearchBtn, 104.0, "搜索 Ctrl+F".into(), self.search_open);
+        push!(
+            Hit::EncodingBtn,
+            118.0,
+            format!("编码：{}", self.encoding_label()),
+            self.settings.encoding != "auto"
+        );
+        push!(
+            Hit::SearchBtn,
+            104.0,
+            "搜索 Ctrl+F".into(),
+            self.search_open || self.search_collapsed
+        );
         v
+    }
+
+    fn sidebar_toggle_rect(&self) -> Rect {
+        let lay = self.layout();
+        Rect::new(lay.toolbar.x + self.s(10.0), lay.toolbar.y + self.s(10.0), self.s(36.0), self.s(36.0))
     }
 
     fn window_buttons(&self) -> Vec<(Hit, Rect, &'static str)> {
         let lay = self.layout();
         let t = lay.toolbar;
         let d = self.s(36.0);
-        let y = t.y + (t.h - d) / 2.0;
+        let y = t.y + self.s(10.0);
         let mut x = t.right() - self.s(12.0) - d;
         let mut v = Vec::new();
         for (hit, glyph) in [(Hit::CloseBtn, "✕"), (Hit::MaxBtn, "□"), (Hit::MinBtn, "−")] {
@@ -1281,6 +1451,12 @@ impl App {
             Hit::SearchClose,
             Rect::new(p.right() - self.s(46.0), p.y + self.s(12.0), self.s(34.0), self.s(34.0)),
             "✕".into(),
+            false,
+        ));
+        v.push((
+            Hit::SearchCollapse,
+            Rect::new(p.right() - self.s(88.0), p.y + self.s(12.0), self.s(34.0), self.s(34.0)),
+            "—".into(),
             false,
         ));
         v.push((
@@ -1330,7 +1506,9 @@ impl App {
         let lay = self.layout();
         // Sidebar glass + toolbar glass + reading card (HIG: content
         // card is the visual focus; chrome stays translucent).
-        self.glass_panel(lay.sidebar, self.s(20.0));
+        if lay.sidebar_visible {
+            self.glass_panel(lay.sidebar, self.s(20.0));
+        }
         self.glass_panel(lay.toolbar, self.s(28.0));
         let card_color = if self.settings.page_theme == "teal" {
             col(0.75, 0.91, 0.85, 1.0)
@@ -1340,13 +1518,17 @@ impl App {
         self.fill_rounded(lay.card, self.s(20.0), card_color);
         self.stroke_rounded(lay.card, self.s(20.0), white(0.8), 1.0);
 
-        self.draw_sidebar(fmt, &lay);
+        if lay.sidebar_visible {
+            self.draw_sidebar(fmt, &lay);
+        }
         self.draw_toolbar(fmt, &lay);
         self.draw_card(fmt, &lay);
         if self.search_open {
             self.draw_search(fmt, &lay);
         }
+        self.draw_toast(fmt, &lay);
         // Splitter grip.
+        if lay.sidebar_visible {
         let grip_h = if self.hover == Hit::Splitter || self.dragging_splitter {
             self.s(90.0)
         } else {
@@ -1362,6 +1544,30 @@ impl App {
             self.s(2.0),
             white(0.7),
         );
+        }
+    }
+
+    fn draw_toast(&mut self, fmt: &TextFormats, lay: &Layout) {
+        // Transient filename toast on folder-search file switches:
+        // drawn only, never takes focus or clicks.
+        let Some((name, at)) = &self.toast else { return };
+        let elapsed = at.elapsed().as_secs_f32();
+        if elapsed > 0.55 {
+            self.toast = None;
+            return;
+        }
+        let alpha = if elapsed > 0.4 { (0.55 - elapsed) / 0.15 } else { 1.0 };
+        let w = (self.s(120.0) + name.chars().count() as f32 * self.s(15.0))
+            .min(lay.card.w - self.s(48.0));
+        let r = Rect::new(
+            lay.card.x + (lay.card.w - w) / 2.0,
+            lay.card.y + lay.card.h / 2.0 - self.s(26.0),
+            w,
+            self.s(52.0),
+        );
+        self.fill_rounded(r, self.s(16.0), white(0.88 * alpha));
+        self.stroke_rounded(r, self.s(16.0), white(0.75 * alpha), 1.0);
+        self.text(name, r.inset(self.s(16.0), 0.0), &fmt.ui_center, ink(0.92 * alpha));
     }
 
     fn draw_sidebar(&mut self, fmt: &TextFormats, lay: &Layout) {
@@ -1383,7 +1589,7 @@ impl App {
             &info,
             Rect::new(
                 lay.sidebar.x + self.s(14.0),
-                lay.sidebar.y + self.s(150.0),
+                lay.sidebar.y + self.s(160.0),
                 lay.sidebar.w - self.s(28.0),
                 self.s(24.0),
             ),
@@ -1446,16 +1652,22 @@ impl App {
             self.fill_rounded(
                 Rect::new(list.right() - self.s(7.0), thumb_y, self.s(5.0), thumb_h),
                 self.s(2.5),
-                col(0.1, 0.35, 0.38, 0.45),
+                col(0.25, 0.32, 0.38, 0.45),
             );
         }
     }
 
     fn draw_toolbar(&mut self, fmt: &TextFormats, lay: &Layout) {
         let t = lay.toolbar;
-        let cy = t.y + t.h / 2.0;
+        let cy = t.y + self.s(28.0);
+        // Sidebar toggle pill.
+        let tr = self.sidebar_toggle_rect();
+        let ta = if self.hover == Hit::SidebarToggle { 0.78 } else { 0.50 };
+        self.fill_rounded(tr, tr.h / 2.0, white(ta));
+        self.stroke_rounded(tr, tr.h / 2.0, white(0.8), 1.0);
+        self.text("☰", tr, &fmt.ui_center, ink(0.9));
         // Labels + values (HIG: group by spacing, no divider clutter).
-        let mut x = t.x + self.s(14.0);
+        let x = t.x + self.s(54.0);
         self.text("字号", Rect::new(x, cy - self.s(12.0), self.s(36.0), self.s(24.0)), &fmt.ui, ink(0.85));
         // Buttons are drawn from the shared rect list; labels sit in gaps.
         for (hit, r, label, active) in self.toolbar_buttons() {
@@ -1493,11 +1705,11 @@ impl App {
             let sx = stats_right - self.s(140.0);
             self.text(
                 &format!("字数 {} · 已读 {}%", self.total_chars, self.progress() as i32),
-                Rect::new(sx, t.y + self.s(8.0), self.s(140.0), self.s(20.0)),
+                Rect::new(sx, t.y + self.s(6.0), self.s(140.0), self.s(20.0)),
                 &fmt.ui_small,
                 ink(0.75),
             );
-            let track = Rect::new(sx, t.y + self.s(36.0), self.s(112.0), self.s(4.0));
+            let track = Rect::new(sx, t.y + self.s(34.0), self.s(112.0), self.s(4.0));
             self.fill_rounded(track, self.s(2.0), white(0.4));
             let fill = Rect::new(track.x, track.y, track.w * self.progress() / 100.0, track.h);
             self.fill_rounded(fill, self.s(2.0), white(0.95));
@@ -1566,16 +1778,30 @@ impl App {
             }
             // Plain-text layout for every row; highlight rects come
             // from cached hit ranges (no rich-text relayout on scroll).
-            let wide_seg = wide(&seg);
-            let layout = unsafe {
-                self.dwrite.CreateTextLayout(
-                    &wide_seg,
-                    &fmt.body,
-                    text_w,
-                    rh,
-                )
+            // Layouts are cached per row: recreating them every frame
+            // re-ran DirectWrite font fallback each time (ProcMon saw
+            // msyhbd.ttc opened 12465 times in one session).
+            let cache_key = (
+                row.line,
+                row.start,
+                row.end,
+                text_w.to_bits() ^ self.settings.font_size.to_bits().rotate_left(7),
+            );
+            let layout = match self.layout_cache.get(&cache_key) {
+                Some(l) => l.clone(),
+                None => {
+                    let wide_seg = wide(&seg);
+                    let made = unsafe {
+                        self.dwrite.CreateTextLayout(&wide_seg, &fmt.body, text_w, rh)
+                    };
+                    let Ok(made) = made else { continue };
+                    if self.layout_cache.len() > 6000 {
+                        self.layout_cache.clear();
+                    }
+                    self.layout_cache.insert(cache_key, made.clone());
+                    made
+                }
             };
-            let Ok(layout) = layout else { continue };
             if let Some(ranges) = self.current_line_hits.get(&row.line) {
                 for &(hs, he) in ranges {
                     if he <= row.start || hs >= row.end {
@@ -1637,21 +1863,21 @@ impl App {
             self.fill_rounded(
                 Rect::new(card.right() - self.s(11.0), thumb_y, self.s(6.0), thumb_h),
                 self.s(3.0),
-                col(0.1, 0.35, 0.38, 0.4),
+                col(0.25, 0.32, 0.38, 0.4),
             );
         }
         // Middle-click autoscroll anchor marker.
         if let Some(a) = self.autoscroll {
             let r = Rect::new(self.mouse.0 - self.s(15.0), a.oy - self.s(15.0), self.s(30.0), self.s(30.0));
             self.fill_rounded(r, self.s(15.0), white(0.7));
-            self.stroke_rounded(r, self.s(15.0), col(0.16, 0.64, 0.63, 1.0), 2.0);
+            self.stroke_rounded(r, self.s(15.0), col(0.20, 0.45, 0.55, 1.0), 2.0);
             self.text("↕", r, &fmt.ui_center, ink(0.9));
         }
     }
 
     fn draw_search(&mut self, fmt: &TextFormats, lay: &Layout) {
         let p = lay.search_panel;
-        self.glass_panel(p, self.s(20.0));
+        self.glass_panel_strong(p, self.s(20.0));
         self.text(
             "关键词字段",
             Rect::new(p.x + self.s(14.0), p.y + self.s(16.0), self.s(100.0), self.s(28.0)),
@@ -1723,7 +1949,7 @@ impl App {
             ty += self.s(28.0);
         }
         self.text(
-            "多个关键词为「或」。← 上一个命中，→ 下一个命中，Enter 下一个文件，Esc 关闭。",
+            "多个关键词为「或」。← 上一个命中，→ 下一个命中，Enter 下一个文件，Esc 收起（保留状态），✕ 关闭并清除。",
             Rect::new(p.x + self.s(14.0), ty, p.w - self.s(28.0), self.s(44.0)),
             &fmt.ui_small,
             ink(0.6),
@@ -1747,13 +1973,19 @@ impl App {
                 if toggle.contains(x, y) {
                     return Hit::FieldToggle(i);
                 }
+                if r.contains(x, y) {
+                    return Hit::FieldEdit(i);
+                }
             }
-            return Hit::Card; // swallow clicks inside panel
+            return Hit::SearchPanel; // swallow clicks, keep EDIT focus
         }
         for (hit, r, _) in self.window_buttons() {
             if r.contains(x, y) {
                 return hit;
             }
+        }
+        if self.sidebar_toggle_rect().contains(x, y) {
+            return Hit::SidebarToggle;
         }
         for (hit, r, _, _) in self.toolbar_buttons() {
             if r.contains(x, y) {
@@ -1765,10 +1997,10 @@ impl App {
                 return hit;
             }
         }
-        if lay.splitter.contains(x, y) {
+        if lay.sidebar_visible && lay.splitter.contains(x, y) {
             return Hit::Splitter;
         }
-        if lay.sidebar_list.contains(x, y) {
+        if lay.sidebar_visible && lay.sidebar_list.contains(x, y) {
             if x > lay.sidebar_list.right() - self.s(12.0) {
                 return Hit::SidebarScrollbar;
             }
@@ -1785,7 +2017,7 @@ impl App {
             }
             return Hit::Card;
         }
-        if lay.sidebar.contains(x, y) {
+        if lay.sidebar_visible && lay.sidebar.contains(x, y) {
             return Hit::Sidebar;
         }
         Hit::None
@@ -1856,19 +2088,32 @@ impl App {
                 self.needs_redraw = true;
             }
             Hit::Reflow => self.toggle_reflow(),
-            Hit::AnimBg => {
-                self.settings.anim_bg = !self.settings.anim_bg;
-                self.start_time = Instant::now();
-                self.schedule_save();
+            Hit::SidebarToggle => {
+                self.sidebar_visible = !self.sidebar_visible;
+                self.rebuild_rows(false);
+                self.layout_search_edits();
                 self.needs_redraw = true;
             }
+            Hit::SortBtn => self.show_sort_menu(),
+            Hit::EncodingBtn => self.show_encoding_menu(),
             Hit::SearchBtn => {
                 if self.search_open {
-                    self.close_search();
+                    self.collapse_search();
                 } else {
                     self.show_search();
                 }
             }
+            Hit::SearchCollapse => self.collapse_search(),
+            Hit::FieldEdit(i) => unsafe {
+                let _ = SetFocus(Some(self.search_edits[i]));
+                let len = GetWindowTextLengthW(self.search_edits[i]);
+                SendMessageW(
+                    self.search_edits[i],
+                    EM_SETSEL,
+                    Some(WPARAM(len.max(0) as usize)),
+                    Some(LPARAM(len as isize)),
+                );
+            },
             Hit::MinBtn => unsafe {
                 let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
             },
@@ -1929,12 +2174,135 @@ impl App {
         }
     }
 
+    fn popup_menu(&self, anchor: Rect, items: &[(u32, &str, bool)]) -> Option<u32> {
+        unsafe {
+            let menu = CreatePopupMenu().ok()?;
+            for (id, label, checked) in items {
+                if *id == 0 {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                } else {
+                    let w = widez(label);
+                    let flags = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+                    let _ = AppendMenuW(menu, flags, *id as usize, PCWSTR(w.as_ptr()));
+                }
+            }
+            let mut pt = POINT { x: anchor.x as i32, y: anchor.bottom() as i32 };
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                Some(0),
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            if cmd.0 > 0 {
+                Some(cmd.0 as u32)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn show_sort_menu(&mut self) {
+        let anchor = self
+            .sidebar_buttons()
+            .into_iter()
+            .find(|(h, _, _, _)| *h == Hit::SortBtn)
+            .map(|(_, r, _, _)| r)
+            .unwrap_or(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let cur = self.settings.sort_key.as_str();
+        let items: [(u32, &str, bool); 7] = [
+            (1, "自然排序", cur == "name"),
+            (2, "修改时间", cur == "modified"),
+            (3, "创建时间", cur == "created"),
+            (4, "文件大小", cur == "size"),
+            (0, "", false),
+            (5, "升序", !self.settings.sort_desc),
+            (6, "降序", self.settings.sort_desc),
+        ];
+        if let Some(cmd) = self.popup_menu(anchor, &items) {
+            match cmd {
+                1 => self.settings.sort_key = "name".into(),
+                2 => self.settings.sort_key = "modified".into(),
+                3 => self.settings.sort_key = "created".into(),
+                4 => self.settings.sort_key = "size".into(),
+                5 => self.settings.sort_desc = false,
+                6 => self.settings.sort_desc = true,
+                _ => return,
+            }
+            self.sort_entries();
+            self.ensure_sidebar_visible();
+            if self.search_open {
+                self.run_search();
+            }
+            self.schedule_save();
+            self.needs_redraw = true;
+        }
+    }
+
+    fn show_encoding_menu(&mut self) {
+        let anchor = self
+            .toolbar_buttons()
+            .into_iter()
+            .find(|(h, _, _, _)| *h == Hit::EncodingBtn)
+            .map(|(_, r, _, _)| r)
+            .unwrap_or(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let cur = self.settings.encoding.as_str();
+        let items: [(u32, &str, bool); 8] = [
+            (1, "自动识别", cur == "auto"),
+            (2, "UTF-8", cur == "utf-8"),
+            (3, "GB18030", cur == "gb18030"),
+            (4, "Big5", cur == "big5"),
+            (5, "Shift-JIS", cur == "shift-jis"),
+            (6, "EUC-KR", cur == "euc-kr"),
+            (7, "UTF-16", cur == "utf-16"),
+            (8, "cp1252", cur == "windows-1252"),
+        ];
+        if let Some(cmd) = self.popup_menu(anchor, &items) {
+            self.settings.encoding = match cmd {
+                2 => "utf-8",
+                3 => "gb18030",
+                4 => "big5",
+                5 => "shift-jis",
+                6 => "euc-kr",
+                7 => "utf-16",
+                8 => "windows-1252",
+                _ => "auto",
+            }
+            .into();
+            if let Some(idx) = self.current_index {
+                let line = self.top_line();
+                self.open_index(idx, Some(line));
+            }
+            if self.search_open {
+                self.run_search();
+            }
+            self.schedule_save();
+            self.needs_redraw = true;
+        }
+    }
+
     fn refresh_search_fields(&mut self) {
         self.layout_search_edits();
         unsafe {
             for i in 0..6 {
                 let show = self.search_open && i < self.settings.search_fields;
-                let _ = ShowWindow(self.search_edits[i], if show { SW_SHOW } else { SW_HIDE });
+                if show {
+                    let _ = SetWindowPos(
+                        self.search_edits[i],
+                        Some(HWND_TOP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                } else {
+                    let _ = ShowWindow(self.search_edits[i], SW_HIDE);
+                }
             }
         }
         self.run_search();
@@ -1955,7 +2323,7 @@ impl App {
             }
             v if v == VK_ESCAPE.0 => {
                 if self.search_open {
-                    self.close_search();
+                    self.collapse_search();
                 } else if self.autoscroll.is_some() {
                     self.autoscroll = None;
                     self.needs_redraw = true;
@@ -2029,7 +2397,7 @@ impl App {
                 self.needs_redraw = true;
             }
         }
-        if self.settings.anim_bg {
+        if self.toast.is_some() {
             self.needs_redraw = true;
         }
         if self.needs_redraw {
@@ -2234,8 +2602,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_GETMINMAXINFO => {
             let info = &mut *(lparam.0 as *mut MINMAXINFO);
-            info.ptMinTrackSize.x = (900.0 * app.scale) as i32;
-            info.ptMinTrackSize.y = (520.0 * app.scale) as i32;
+            info.ptMinTrackSize.x = (640.0 * app.scale) as i32;
+            info.ptMinTrackSize.y = (420.0 * app.scale) as i32;
             LRESULT(0)
         }
         WM_PAINT => {
@@ -2281,8 +2649,8 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CTLCOLOREDIT => {
-            SetTextColor(HDC(wparam.0 as *mut std::ffi::c_void), COLORREF(0x00363b17));
-            SetBkColor(HDC(wparam.0 as *mut std::ffi::c_void), COLORREF(0x00fcf7f2));
+            SetTextColor(HDC(wparam.0 as *mut std::ffi::c_void), COLORREF(0x0029221a));
+            SetBkColor(HDC(wparam.0 as *mut std::ffi::c_void), COLORREF(0x00faf9f7));
             LRESULT(app.edit_brush.0 as isize)
         }
         WM_MOUSEMOVE => {
@@ -2290,7 +2658,7 @@ unsafe extern "system" fn wnd_proc(
             app.mouse = (x, y);
             if app.dragging_splitter {
                 let gap = app.s(14.0);
-                let w = ((x - gap) / app.scale).clamp(190.0, app.width / app.scale * 0.6);
+                let w = ((x - gap) / app.scale).clamp(190.0, (app.width / app.scale * 0.45).min(560.0));
                 app.settings.side_w = w;
                 app.rebuild_rows(false);
                 app.layout_search_edits();
@@ -2527,10 +2895,16 @@ pub fn run() -> i32 {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = widez("glasstxtreader_main");
+        let app_icon = LoadIconW(
+            Some(instance.into()),
+            PCWSTR(1usize as *const u16),
+        )
+        .unwrap_or_default();
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance.into(),
+            hIcon: app_icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
@@ -2568,7 +2942,7 @@ pub fn run() -> i32 {
             WINDOW_EX_STYLE(0),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             wx,
             wy,
             ww,
@@ -2651,7 +3025,7 @@ pub fn run() -> i32 {
                 return 1;
             }
         };
-        let dcomp_target = match dcomp_device.CreateTargetForHwnd(hwnd, true) {
+        let dcomp_target = match dcomp_device.CreateTargetForHwnd(hwnd, false) {
             Ok(t) => t,
             Err(_) => return 1,
         };
@@ -2680,6 +3054,11 @@ pub fn run() -> i32 {
             Err(_) => return 1,
         };
 
+        // Cache the system font collection once; passing None made
+        // DirectWrite re-resolve families (and reopen font files)
+        // far more often than necessary.
+        let mut font_collection: Option<IDWriteFontCollection> = None;
+        let _ = dwrite.GetSystemFontCollection(&mut font_collection, false);
         let dpi = GetDpiForWindow(hwnd);
         let scale = if dpi == 0 { 1.0 } else { (dpi as f32 / 96.0).clamp(0.5, 4.0) };
 
@@ -2703,12 +3082,11 @@ pub fn run() -> i32 {
             PCWSTR(widez("Microsoft YaHei UI").as_ptr()),
         );
         for i in 0..6 {
-            let placeholder = widez(&format!("关键词 {}", i + 1));
             let edit = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 PCWSTR(edit_class.as_ptr()),
-                PCWSTR(placeholder.as_ptr()),
-                WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                PCWSTR::null(),
+                WS_CHILD | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                 0,
                 0,
                 100,
@@ -2720,11 +3098,18 @@ pub fn run() -> i32 {
             )
             .unwrap_or_default();
             SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            let cue = widez(&format!("关键词 {}", i + 1));
+            SendMessageW(
+                edit,
+                EM_SETCUEBANNER,
+                Some(WPARAM(1)),
+                Some(LPARAM(cue.as_ptr() as isize)),
+            );
             let _ = SetWindowSubclass(edit, Some(edit_subclass), 1, 0);
             let _ = ShowWindow(edit, SW_HIDE);
             search_edits[i] = edit;
         }
-        let edit_brush = CreateSolidBrush(COLORREF(0x00fcf7f2));
+        let edit_brush = CreateSolidBrush(COLORREF(0x00faf9f7));
 
         let mut search_enabled = [true; 6];
         for (i, v) in settings.search_enabled.iter().enumerate().take(6) {
@@ -2745,7 +3130,6 @@ pub fn run() -> i32 {
             height: init_h as f32,
             scale,
             needs_redraw: true,
-            start_time: Instant::now(),
             last_frame: Instant::now(),
             folder: PathBuf::new(),
             entries: Vec::new(),
@@ -2784,6 +3168,13 @@ pub fn run() -> i32 {
             search_cache: HashMap::new(),
             edit_brush,
             formats_cache: None,
+            sidebar_visible: true,
+            search_collapsed: false,
+            toast: None,
+            font_collection,
+            layout_cache: HashMap::new(),
+            brush_cache: std::cell::RefCell::new(HashMap::new()),
+            glass_brush_cache: std::cell::RefCell::new(HashMap::new()),
         });
         for i in 0..6 {
             if let Some(t) = app.settings.search_texts.get(i).cloned() {
@@ -2817,7 +3208,7 @@ pub fn run() -> i32 {
         let mut msg = MSG::default();
         loop {
             let app_ref = &mut *app_ptr;
-            let animating = app_ref.settings.anim_bg
+            let animating = app_ref.toast.is_some()
                 || (app_ref.scroll_target - app_ref.scroll_y).abs() > 0.05
                 || (app_ref.sidebar_target - app_ref.sidebar_scroll).abs() > 0.05
                 || app_ref.autoscroll.is_some()
@@ -2827,6 +3218,9 @@ pub fn run() -> i32 {
                     if msg.message == WM_QUIT {
                         let _ = Box::from_raw(app_ptr);
                         return msg.wParam.0 as i32;
+                    }
+                    if (*app_ptr).search_open && IsDialogMessageW(hwnd, &msg).as_bool() {
+                        continue;
                     }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -2841,8 +3235,10 @@ pub fn run() -> i32 {
                     let _ = Box::from_raw(app_ptr);
                     return msg.wParam.0 as i32;
                 }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                if !((*app_ptr).search_open && IsDialogMessageW(hwnd, &msg).as_bool()) {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
                 (*app_ptr).frame_tick();
             }
         }

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- glasstxtreader icon source: transparent glass tile + open book.
+       build.rs rasterizes the same design into a multi-size ICO at
+       build time (binary icons are not committed). -->
+  <defs>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#cfe0ea" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="page" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#eef3f6"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="228" height="228" rx="52" fill="url(#glass)"
+        stroke="#ffffff" stroke-opacity="0.9" stroke-width="3"/>
+  <rect x="14" y="14" width="228" height="110" rx="52" fill="#ffffff" opacity="0.35"/>
+  <!-- open book -->
+  <path d="M128 84 C104 66 72 62 48 70 L48 184 C72 176 104 180 128 196
+           C152 180 184 176 208 184 L208 70 C184 62 152 66 128 84 Z"
+        fill="url(#page)" stroke="#8fa9ba" stroke-width="4" stroke-linejoin="round"/>
+  <line x1="128" y1="84" x2="128" y2="196" stroke="#8fa9ba" stroke-width="4"/>
+  <g stroke="#5b7a8d" stroke-width="7" stroke-linecap="round" opacity="0.75">
+    <line x1="66" y1="98" x2="110" y2="90"/>
+    <line x1="66" y1="122" x2="110" y2="114"/>
+    <line x1="66" y1="146" x2="100" y2="139"/>
+    <line x1="146" y1="90" x2="190" y2="98"/>
+    <line x1="146" y1="114" x2="190" y2="122"/>
+    <line x1="156" y1="139" x2="190" y2="146"/>
+  </g>
+  <!-- bookmark ribbon -->
+  <path d="M172 62 L172 118 L186 104 L200 118 L200 62 Z" fill="#2e7d9b" opacity="0.9"/>
+</svg>
