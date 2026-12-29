@@ -70,6 +70,12 @@ impl PortablePaths {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    pub glass: Glass,
+    pub anim: Anim,
+    /// Reading column cap in characters (0 = full width).
+    pub text_width: f32,
+    /// Folder search threads (0 = auto: 1 on HDD, up to 8 on SSD).
+    pub search_threads: usize,
     pub font_size: f32,
     pub line_spacing: f32,
     pub page_theme: String, // "white" | "teal"
@@ -91,6 +97,42 @@ pub struct Settings {
     pub search_all_files: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Glass {
+    /// White/dark film over the refraction, 0..0.95.
+    pub opacity: f32,
+    pub frost: f32,
+    pub blur: f32,
+    pub refraction: f32,
+    pub dispersion: f32,
+    pub vibrancy: f32,
+    pub rim: f32,
+    pub lens: f32,
+    pub radius: f32,
+}
+impl Default for Glass {
+    fn default() -> Self {
+        Self { opacity: 0.38, frost: 0.6, blur: 3.0, refraction: 1.0, dispersion: 0.2, vibrancy: 1.35, rim: 1.0, lens: 40.0, radius: 24.0 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Anim {
+    pub enabled: bool,
+    pub morph_menu: bool,
+    /// Spring response in seconds (Apple default 0.35).
+    pub duration: f32,
+    pub damping: f32,
+    pub scroll_speed: f32,
+}
+impl Default for Anim {
+    fn default() -> Self {
+        Self { enabled: true, morph_menu: true, duration: 0.35, damping: 0.75, scroll_speed: 18.0 }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
 pub struct WinRect {
     pub x: i32,
@@ -102,6 +144,10 @@ pub struct WinRect {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            glass: Glass::default(),
+            anim: Anim::default(),
+            text_width: 48.0,
+            search_threads: 0,
             font_size: 22.0,
             line_spacing: 1.5,
             page_theme: "white".into(),
@@ -135,16 +181,32 @@ impl Settings {
         s.line_spacing = s.line_spacing.clamp(1.0, 3.0);
         s.side_w = s.side_w.clamp(190.0, 900.0);
         s.search_fields = s.search_fields.clamp(1, 6);
+        let g = &mut s.glass;
+        g.opacity = g.opacity.clamp(0.0, 0.95);
+        g.radius = g.radius.clamp(0.0, 40.0);
+        g.lens = g.lens.clamp(4.0, 80.0);
+        s.anim.duration = s.anim.duration.clamp(0.1, 0.8);
+        s.anim.damping = s.anim.damping.clamp(0.4, 1.0);
+        s.anim.scroll_speed = s.anim.scroll_speed.clamp(6.0, 60.0);
         s
     }
 
     /// Atomic save via a temp file inside data/ (never %TEMP%).
     pub fn save(&self, paths: &PortablePaths) {
-        // Cap remembered positions so the file cannot grow forever.
+        // Cap remembered positions; the last opened file is always kept.
         let mut out = self.clone();
-        if out.last_lines.len() > 2000 {
-            let keep: Vec<String> = out.last_lines.keys().take(2000).cloned().collect();
-            out.last_lines.retain(|k, _| keep.contains(k));
+        let excess = out.last_lines.len().saturating_sub(20_000);
+        if excess > 0 {
+            let drop: Vec<String> = out
+                .last_lines
+                .keys()
+                .filter(|k| !k.starts_with(&self.last_file))
+                .take(excess)
+                .cloned()
+                .collect();
+            for k in drop {
+                out.last_lines.remove(&k);
+            }
         }
         if let Ok(text) = serde_json::to_string_pretty(&out) {
             let tmp = paths.data.join("settings.json.tmp");

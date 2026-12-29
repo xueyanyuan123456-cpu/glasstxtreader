@@ -1,0 +1,1023 @@
+//! Window, messages, mouse, keyboard and IME.
+
+use super::gfx::{widez, Gfx};
+use super::view::ROW_H;
+use super::*;
+use crate::glass::spring::Rect;
+use crate::settings::WinRect;
+use std::cell::RefCell;
+use std::path::Path;
+use windows::core::{Result, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::Ime::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+
+const CF_UNICODE: u32 = 13;
+const WM_MOUSELEAVE_: u32 = 0x02A3;
+
+thread_local!(pub static APP: RefCell<Option<App>> = const { RefCell::new(None) });
+
+/// Run `f` on the app, then render if anything changed. Returns None if
+/// the app is already borrowed (a nested message from a system call).
+pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| {
+        let mut a = a.try_borrow_mut().ok()?;
+        let app = a.as_mut()?;
+        let r = f(app);
+        app.render();
+        app.sync_ticker();
+        if app.device_lost {
+            app.recover();
+        }
+        Some(r)
+    })
+}
+
+impl App {
+    fn recover(&mut self) {
+        self.device_lost = false;
+        self.paths.log("graphics device lost, recreating");
+        self.menu = None;
+        self.layers = None;
+        for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface] {
+            *s = None;
+        }
+        self.gfx.comp = None; // one composition target per window
+        match Gfx::new(Some(self.hwnd), self.scale) {
+            Ok(g) => {
+                self.gfx = g;
+                self.create_surfaces();
+                self.layout_cache.clear();
+                self.invalidate();
+                self.render();
+            }
+            Err(e) => self.paths.log(&format!("recreate failed: {e}")),
+        }
+    }
+
+    fn create_surfaces(&mut self) {
+        // Creation order is stacking order.
+        self.main_surface = self.gfx.surface(self.width as u32, self.height as u32);
+        self.search_surface = self.gfx.surface(2, 2);
+        self.settings_surface = self.gfx.surface(2, 2);
+        self.menu_surface = self.gfx.surface(2, 2);
+        self.toast_surface = self.gfx.surface(2, 2);
+    }
+
+    pub fn save_all(&mut self) {
+        self.save_line_pos();
+        unsafe {
+            let mut r = RECT::default();
+            let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32;
+            if style & WS_MINIMIZE.0 == 0 && GetWindowRect(self.hwnd, &mut r).is_ok() {
+                self.settings.maximized = style & WS_MAXIMIZE.0 != 0;
+                if !self.settings.maximized {
+                    self.settings.win_rect = Some(WinRect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top });
+                }
+            }
+        }
+        if !self.folder.as_os_str().is_empty() {
+            self.settings.last_folder = self.folder.display().to_string();
+        }
+        if !self.current_path.as_os_str().is_empty() {
+            self.settings.last_file = self.current_path.display().to_string();
+        }
+        self.settings.search_texts = self.fields.iter().map(|f| f.text()).collect();
+        self.settings.search_enabled = self.search_enabled.to_vec();
+        self.settings.save(&self.paths);
+    }
+
+    fn resize(&mut self, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        (self.width, self.height) = (w as f32, h as f32);
+        self.menu = None;
+        if let Some(s) = &self.menu_surface {
+            self.gfx.place(s, 0.0, 0.0, 0.0);
+        }
+        self.layers = None;
+        self.list_target = self.list_target.clamp(0.0, self.list_max());
+        self.list_scroll = self.list_target;
+        self.invalidate();
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Id {
+        if let Some(m) = self.menu.as_ref().filter(|m| m.motion.opening()) {
+            if !m.rect.contains(x, y) {
+                return Id::Nothing;
+            }
+            let i = ((y - m.rect.y - self.s(8.0)) / self.s(32.0)).floor();
+            return if i >= 0.0 && (i as usize) < self.menu_items(m.kind).len() { Id::MenuItem(i as usize) } else { Id::Panel };
+        }
+        for (open, panel) in [(self.settings_open, true), (self.search_open, false)] {
+            if !open {
+                continue;
+            }
+            let p = if panel { self.settings_panel() } else { self.search_panel() };
+            if p.rect.contains(x, y) {
+                let (lx, ly) = (x - p.rect.x, y - p.rect.y);
+                return p
+                    .widgets
+                    .iter()
+                    .find(|w| {
+                        // Scrolled-away widgets are not clickable.
+                        let in_body = w.r.y + w.r.h > p.body.y;
+                        w.id != Id::Nothing && w.r.contains(lx, ly) && (!in_body || p.body.contains(lx, ly))
+                    })
+                    .map_or(Id::Panel, |w| w.id);
+            }
+        }
+        let m = self.main_layout();
+        if let Some(w) = m.widgets.iter().find(|w| w.id != Id::Nothing && w.r.contains(x, y)) {
+            return w.id;
+        }
+        if m.splitter.is_some_and(|r| r.contains(x, y)) {
+            return Id::Splitter;
+        }
+        if m.sidebar.is_some() && m.list.contains(x, y) {
+            if x > m.list.x + m.list.w - self.s(8.0) && self.list_max() > 0.0 {
+                return Id::ListScrollbar;
+            }
+            let i = ((y - m.list.y + self.list_scroll) / self.s(ROW_H)).floor() as usize;
+            return if i < self.entries.len() { Id::FileRow(i) } else { Id::Nothing };
+        }
+        if m.view.contains(x, y) {
+            return if x > m.view.x + m.view.w - self.s(14.0) { Id::Scrollbar } else { Id::Card };
+        }
+        Id::Nothing
+    }
+
+    /// Anchor rect and label of the widget that opens a menu.
+    fn anchor(&self, id: Id) -> Option<(Rect, String)> {
+        self.main_layout().widgets.into_iter().find(|w| w.id == id).map(|w| match w.kind {
+            view::Kind::Pill(label, _) => (w.r, label),
+            _ => (w.r, String::new()),
+        })
+    }
+
+    fn set_font(&mut self, v: f32) {
+        let v = v.round().clamp(10.0, 96.0);
+        if v != self.settings.font_size {
+            self.settings.font_size = v;
+            self.rebuild_rows();
+            self.invalidate();
+            self.schedule_save();
+        }
+    }
+
+    fn set_spacing(&mut self, v: f32) {
+        let line = self.top_line();
+        self.settings.line_spacing = ((v * 10.0).round() / 10.0).clamp(1.0, 3.0);
+        self.scroll_to_line(line, false, true);
+        self.invalidate();
+        self.schedule_save();
+    }
+
+    fn click(&mut self, id: Id) -> Option<Action> {
+        match id {
+            Id::OpenFolder => return Some(Action::PickFolder),
+            Id::Min => return Some(Action::Minimize),
+            Id::Max => return Some(Action::ToggleMax),
+            Id::Close => return Some(Action::Close),
+            Id::Parent => {
+                if let Some(p) = self.folder.parent().map(Path::to_path_buf) {
+                    self.load_folder(p, None);
+                }
+            }
+            Id::FontMinus => self.set_font(self.settings.font_size - 1.0),
+            Id::FontPlus => self.set_font(self.settings.font_size + 1.0),
+            Id::SpaceMinus => self.set_spacing(self.settings.line_spacing - 0.1),
+            Id::SpacePlus => self.set_spacing(self.settings.line_spacing + 0.1),
+            Id::Reflow => {
+                self.save_line_pos();
+                let chars = self.doc.prefix.get(self.top_line()).copied();
+                self.settings.reflow = !self.settings.reflow;
+                self.doc_path = PathBuf::new();
+                if let Some(i) = self.current_index {
+                    let line = (self.doc.lines.len() as f32 * ratio) as usize;
+                    self.open_file(i, Want { line: Some(line), center: false });
+                }
+                if self.search_open || self.search_collapsed {
+                    self.run_search();
+                }
+                self.invalidate();
+            }
+            Id::Sidebar => {
+                if self.width < self.s(780.0) {
+                    self.narrow_sidebar = !self.narrow_sidebar;
+                } else {
+                    self.sidebar_visible = !self.sidebar_visible;
+                }
+                self.invalidate();
+            }
+            Id::EncodingMenu | Id::SortMenu | Id::ThemeMenu => {
+                let kind = match id {
+                    Id::EncodingMenu => MenuKind::Encoding,
+                    Id::SortMenu => MenuKind::Sort,
+                    _ => MenuKind::Theme,
+                };
+                if let Some((r, label)) = self.anchor(id) {
+                    self.hover = Id::Nothing;
+                    self.open_menu(kind, r, &label);
+                }
+            }
+            Id::SearchToggle => {
+                if self.search_open {
+                    self.collapse_search();
+                } else {
+                    self.open_search();
+                }
+                self.invalidate();
+            }
+            Id::SearchCollapse => {
+                self.collapse_search();
+                self.invalidate();
+            }
+            Id::SearchClose => {
+                self.close_search();
+                self.invalidate();
+            }
+            Id::SettingsToggle => {
+                if self.settings_open {
+                    self.close_settings();
+                } else {
+                    self.open_settings();
+                }
+                self.invalidate();
+            }
+            Id::FileRow(i) => {
+                if let Some(e) = self.entries.get(i) {
+                    let (dir, path) = (e.is_dir, e.path.clone());
+                    if dir {
+                        self.load_folder(path, None);
+                    } else if let Some(f) = self.files.iter().position(|&ei| ei == i) {
+                        self.open_file(f, Want::default());
+                        if self.search_open && !self.settings.search_all_files {
+                            self.cancel_search(); // re-run when the file arrives
+                        }
+                    }
+                }
+            }
+            Id::FieldMinus | Id::FieldPlus => {
+                let n = self.settings.search_fields;
+                self.settings.search_fields = if id == Id::FieldPlus { (n + 1).min(6) } else { n.saturating_sub(1).max(1) };
+                self.focus = self.focus.filter(|&f| f < self.settings.search_fields);
+                self.run_search();
+                self.schedule_save();
+            }
+            Id::Field(i) => {
+                self.focus = Some(i);
+                self.composing.clear();
+                let end = self.fields[i].chars.len();
+                self.fields[i].move_to(end);
+                self.dirty_search = true;
+            }
+            Id::FieldToggle(i) => {
+                self.search_enabled[i] = !self.search_enabled[i];
+                self.run_search();
+                self.schedule_save();
+            }
+            Id::Scope => {
+                self.settings.search_all_files = !self.settings.search_all_files;
+                self.run_search();
+                self.schedule_save();
+            }
+            Id::Prev => self.go_match(false),
+            Id::Next => self.go_match(true),
+            Id::Theme(i) => self.set_theme(i),
+            Id::AnimToggle => {
+                self.settings.anim.enabled = !self.settings.anim.enabled;
+                self.dirty_settings = true;
+                self.schedule_save();
+            }
+            Id::MorphToggle => {
+                self.settings.anim.morph_menu = !self.settings.anim.morph_menu;
+                self.dirty_settings = true;
+                self.schedule_save();
+            }
+            Id::Threads => {
+                self.settings.search_threads = match self.settings.search_threads {
+                    0 => 1,
+                    1 => 2,
+                    2 => 4,
+                    4 => 8,
+                    _ => 0,
+                };
+                self.dirty_settings = true;
+                self.schedule_save();
+            }
+            Id::ResetLook => self.reset_look(),
+            _ => {}
+        }
+        None
+    }
+
+    fn mouse_down(&mut self, x: f32, y: f32) -> Option<Action> {
+        self.mouse = (x, y);
+        if self.autoscroll.take().is_some() {
+            self.redraw();
+            return None;
+        }
+        let id = self.hit_test(x, y);
+        if let Some(menu) = self.menu.as_ref().filter(|m| m.motion.opening()) {
+            let kind = menu.kind;
+            self.close_menu();
+            if let Id::MenuItem(i) = id {
+                self.menu_pick(kind, i);
+            }
+            return None;
+        }
+        if self.settings_open && !self.settings_panel().rect.contains(x, y) && id != Id::SettingsToggle && id != Id::Close {
+            self.close_settings();
+            return None;
+        }
+        match id {
+            Id::Splitter => self.drag = Drag::Splitter,
+            Id::Scrollbar => self.drag = Drag::Scrollbar,
+            Id::ListScrollbar => self.drag = Drag::ListScrollbar,
+            Id::Slider(i) => self.drag = Drag::Slider(i),
+            Id::Card => {
+                if self.focus.take().is_some() {
+                    self.composing.clear();
+                    self.dirty_search = true;
+                }
+                return None;
+            }
+            Id::Nothing => {
+                let t = self.main_layout().toolbar;
+                return (t.contains(x, y) || y < self.s(14.0)).then_some(Action::DragWindow);
+            }
+            id => return self.click(id),
+        }
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+        self.drag_to(x, y);
+        None
+    }
+
+    fn drag_to(&mut self, x: f32, y: f32) {
+        let m = self.main_layout();
+        match self.drag {
+            Drag::Splitter => {
+                self.settings.side_w = ((x - self.s(12.0)) / self.scale).clamp(210.0, 700.0);
+                self.invalidate();
+            }
+            Drag::Scrollbar => {
+                let frac = ((y - m.view.y) / m.view.h.max(1.0)).clamp(0.0, 1.0);
+                self.scroll_y = frac * self.max_scroll();
+                self.scroll_target = self.scroll_y;
+                self.redraw();
+            }
+            Drag::ListScrollbar => {
+                let frac = ((y - m.list.y) / m.list.h.max(1.0)).clamp(0.0, 1.0);
+                self.list_scroll = frac * self.list_max();
+                self.list_target = self.list_scroll;
+                self.redraw();
+            }
+            Drag::Slider(i) => {
+                let p = self.settings_panel();
+                if let Some(w) = p.widgets.iter().find(|w| w.id == Id::Slider(i)) {
+                    let track = draw::slider_track(w.r);
+                    self.set_slider(i, (x - p.rect.x - track.x) / track.w);
+                }
+            }
+            Drag::None => {}
+        }
+    }
+
+    fn mouse_move(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        if self.drag != Drag::None {
+            self.drag_to(x, y);
+            return;
+        }
+        if let Some(a) = &mut self.autoscroll {
+            a.cy = y;
+            if (y - a.y).abs() > 6.0 * self.scale {
+                a.moved = true;
+            }
+        }
+        let id = self.hit_test(x, y);
+        if id != self.hover {
+            self.hover = id;
+            if self.menu.is_some() {
+                self.paint_menu_content();
+                self.present_menu();
+            } else if self.settings_open {
+                self.dirty_settings = true;
+                self.redraw();
+            } else {
+                self.dirty_search = self.search_open;
+                self.redraw();
+            }
+        }
+        let cursor = match id {
+            Id::Splitter => IDC_SIZEWE,
+            Id::Field(_) => IDC_IBEAM,
+            Id::Nothing | Id::Card | Id::Panel => IDC_ARROW,
+            _ => IDC_HAND,
+        };
+        unsafe {
+            if let Ok(c) = LoadCursorW(None, cursor) {
+                SetCursor(Some(c));
+            }
+        }
+    }
+
+    fn wheel(&mut self, x: f32, y: f32, delta: f32, ctrl: bool) {
+        let notches = delta / 120.0;
+        let step = notches * self.s(60.0);
+        if self.settings_open && self.settings_panel().rect.contains(x, y) {
+            let max = self.settings_panel().max_scroll;
+            self.settings_scroll = (self.settings_scroll - step).clamp(0.0, max);
+            self.dirty_settings = true;
+        } else if self.search_open && self.search_panel().rect.contains(x, y) {
+            let max = self.search_panel().max_scroll;
+            self.search_scroll = (self.search_scroll - step).clamp(0.0, max);
+            self.dirty_search = true;
+        } else if ctrl {
+            self.set_font(self.settings.font_size + notches.signum());
+        } else if self.main_layout().sidebar.is_some_and(|r| r.contains(x, y)) {
+            self.list_target = (self.list_target - notches * self.s(ROW_H) * 3.0).clamp(0.0, self.list_max());
+            if !self.settings.anim.enabled {
+                self.list_scroll = self.list_target;
+            }
+            self.redraw();
+        } else {
+            self.scroll_by(-notches * self.row_h() * 3.0);
+        }
+    }
+
+    fn key(&mut self, vk: u16, ctrl: bool, shift: bool) {
+        let v = VIRTUAL_KEY(vk);
+        if ctrl && v == VK_F {
+            if self.search_open {
+                self.focus = Some(0);
+                self.dirty_search = true;
+            } else {
+                self.open_search();
+                self.invalidate();
+            }
+            return;
+        }
+        if v == VK_ESCAPE {
+            if self.menu.is_some() {
+                self.close_menu();
+            } else if self.settings_open {
+                self.close_settings();
+            } else if self.search_open {
+                self.collapse_search();
+            } else {
+                self.autoscroll = None;
+            }
+            self.invalidate();
+            return;
+        }
+        if v == VK_RETURN {
+            self.step_file(if shift { -1 } else { 1 });
+            return;
+        }
+        if let Some(i) = self.focus.filter(|_| self.search_open) {
+            let n = self.settings.search_fields;
+            let mut edited = false;
+            let f = &mut self.fields[i];
+            match v {
+                VK_LEFT => f.move_to(f.caret.saturating_sub(1)),
+                VK_RIGHT => f.move_to(f.caret + 1),
+                VK_HOME => f.move_to(0),
+                VK_END => f.move_to(usize::MAX),
+                VK_DELETE => {
+                    f.delete();
+                    edited = true;
+                }
+                VK_TAB => self.focus = Some((i + if shift { n - 1 } else { 1 }) % n),
+                VK_A if ctrl => f.all = true,
+                VK_C if ctrl => set_clipboard(self.hwnd, &f.text()),
+                VK_X if ctrl && f.all => {
+                    set_clipboard(self.hwnd, &f.text());
+                    f.delete();
+                    edited = true;
+                }
+                VK_V if ctrl => {
+                    if let Some(s) = get_clipboard(self.hwnd) {
+                        f.insert(s.lines().next().unwrap_or(""));
+                        edited = true;
+                    }
+                }
+                _ => {}
+            }
+            self.dirty_search = true;
+            if edited {
+                self.edited();
+            }
+            return;
+        }
+        match v {
+            VK_LEFT => self.go_match(false),
+            VK_RIGHT => self.go_match(true),
+            VK_UP => self.scroll_by(-self.row_h() * 2.0),
+            VK_DOWN => self.scroll_by(self.row_h() * 2.0),
+            VK_PRIOR => self.scroll_by(-self.view_h() * 0.9),
+            VK_NEXT | VK_SPACE => self.scroll_by(self.view_h() * 0.9),
+            VK_HOME => self.scroll_by(-f32::MAX),
+            VK_END => self.scroll_by(f32::MAX),
+            _ => {}
+        }
+    }
+
+    fn edited(&mut self) {
+        self.dirty_search = true;
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_SEARCH, 250, None);
+        }
+    }
+
+    fn char_input(&mut self, unit: u16) {
+        let Some(i) = self.focus.filter(|_| self.search_open) else { return };
+        if (0xD800..0xDC00).contains(&unit) {
+            self.surrogate = unit;
+            return;
+        }
+        let units = if (0xDC00..0xE000).contains(&unit) { vec![std::mem::take(&mut self.surrogate), unit] } else { vec![unit] };
+        match unit {
+            8 => self.fields[i].backspace(),
+            0..=31 => return,
+            _ => self.fields[i].insert(&String::from_utf16_lossy(&units)),
+        }
+        self.edited();
+    }
+
+    /// Put the IME candidate window at the caret.
+    fn place_ime(&self) {
+        let Some(i) = self.focus.filter(|_| self.search_open) else { return };
+        let p = self.search_panel();
+        let Some(w) = p.widgets.iter().find(|w| w.id == Id::Field(i)) else { return };
+        let f = &self.fields[i];
+        let before: String = f.chars[..f.caret].iter().collect();
+        let x = (self.gfx.text_width(&before, gfx::Style::Ui) + self.s(8.0)).min(w.r.w - self.s(8.0));
+        let pt = POINT { x: (p.rect.x + w.r.x + x) as i32, y: (p.rect.y + w.r.y + w.r.h) as i32 };
+        unsafe {
+            let himc = ImmGetContext(self.hwnd);
+            let form = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: pt, rcArea: RECT::default() };
+            let _ = ImmSetCompositionWindow(himc, &form);
+            let cand = CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_CANDIDATEPOS, ptCurrentPos: pt, rcArea: RECT::default() };
+            let _ = ImmSetCandidateWindow(himc, &cand);
+            let _ = ImmReleaseContext(self.hwnd, himc);
+        }
+    }
+
+    fn on_timer(&mut self, id: usize) {
+        let kill = |h| unsafe {
+            let _ = KillTimer(Some(h), id);
+        };
+        match id {
+            TIMER_SAVE => {
+                kill(self.hwnd);
+                self.save_all();
+            }
+            TIMER_SEARCH => {
+                kill(self.hwnd);
+                if self.search_open {
+                    self.run_search();
+                    self.schedule_save();
+                }
+            }
+            TIMER_PROGRESS => {
+                if self.job.is_none() && self.folder_loading.is_none() {
+                    kill(self.hwnd);
+                }
+                if self.folder_loading.is_some() || !self.search_open {
+                    self.redraw();
+                } else {
+                    // Only the panel changes: leave the page alone.
+                    self.dirty_search = true;
+                }
+            }
+            TIMER_TOAST => {
+                kill(self.hwnd);
+                self.toast = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn get_clipboard(hwnd: HWND) -> Option<String> {
+    unsafe {
+        OpenClipboard(Some(hwnd)).ok()?;
+        let text = GetClipboardData(CF_UNICODE).ok().and_then(|h| {
+            let mem = HGLOBAL(h.0);
+            let p = GlobalLock(mem) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let max = GlobalSize(mem) / 2;
+            let mut n = 0;
+            while n < max && *p.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(mem);
+            Some(s)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+fn set_clipboard(hwnd: HWND, s: &str) {
+    let w = widez(s);
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
+            let p = GlobalLock(mem) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                let _ = GlobalUnlock(mem);
+                let _ = SetClipboardData(CF_UNICODE, Some(HANDLE(mem.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+fn pick_folder(hwnd: HWND, initial: &Path) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        // Keep the shell from adding the folder to "recent items".
+        dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT).ok()?;
+        if initial.is_dir() {
+            let w = widez(&initial.display().to_string());
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None) {
+                let _ = dialog.SetFolder(&item);
+            }
+        }
+        dialog.Show(Some(hwnd)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let p: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
+/// Runs outside the app borrow: these calls pump or send messages.
+fn act(hwnd: HWND, a: Action) {
+    unsafe {
+        match a {
+            Action::Minimize => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            Action::ToggleMax => {
+                let max = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZE.0 != 0;
+                let _ = ShowWindow(hwnd, if max { SW_RESTORE } else { SW_MAXIMIZE });
+            }
+            Action::Close => {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            Action::DragWindow => {
+                let _ = ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+            }
+            Action::PickFolder => {
+                let Some(cur) = with(|a| a.folder.clone()) else { return };
+                if let Some(folder) = pick_folder(hwnd, &cur) {
+                    with(|a| a.load_folder(folder, None));
+                }
+            }
+        }
+    }
+}
+
+fn frame_thickness(hwnd: HWND) -> (i32, i32) {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        (GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad, GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad)
+    }
+}
+
+fn nc_hit_test(hwnd: HWND, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZE.0 != 0 || GetWindowRect(hwnd, &mut r).is_err() {
+            return LRESULT(HTCLIENT as isize);
+        }
+        let (x, y) = xy(lp);
+        let (x, y) = (x as i32 - r.left, y as i32 - r.top);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let (fx, fy) = frame_thickness(hwnd);
+        let hit = match (y < fy, y >= h - fy, x < fx, x >= w - fx) {
+            (true, _, true, _) => HTTOPLEFT,
+            (true, _, _, true) => HTTOPRIGHT,
+            (_, true, true, _) => HTBOTTOMLEFT,
+            (_, true, _, true) => HTBOTTOMRIGHT,
+            (_, _, true, _) => HTLEFT,
+            (_, _, _, true) => HTRIGHT,
+            (true, _, _, _) => HTTOP,
+            (_, true, _, _) => HTBOTTOM,
+            _ => HTCLIENT,
+        };
+        LRESULT(hit as isize)
+    }
+}
+
+fn xy(lp: LPARAM) -> (f32, f32) {
+    ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32)
+}
+
+pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let ctrl = || GetKeyState(VK_CONTROL.0 as i32) < 0;
+    let shift = || GetKeyState(VK_SHIFT.0 as i32) < 0;
+    match msg {
+        WM_NCCALCSIZE if wp.0 != 0 => {
+            // Borderless; when maximized keep inside the work area.
+            if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZE.0 != 0 {
+                let p = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+                let (fx, fy) = frame_thickness(hwnd);
+                p.rgrc[0].left += fx;
+                p.rgrc[0].top += fy;
+                p.rgrc[0].right -= fx;
+                p.rgrc[0].bottom -= fy;
+            }
+        }
+        WM_NCHITTEST => return nc_hit_test(hwnd, lp),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(Some(hwnd), None);
+            with(|a| a.redraw());
+        }
+        WM_SIZE => {
+            with(|a| a.resize((lp.0 & 0xffff) as u32, ((lp.0 >> 16) & 0xffff) as u32));
+        }
+        WM_DPICHANGED => {
+            with(|a| {
+                a.scale = ((wp.0 & 0xffff) as f32 / 96.0).clamp(0.5, 4.0);
+                a.gfx.set_scale(a.scale);
+                a.layout_cache.clear();
+                a.invalidate();
+            });
+            let r = &*(lp.0 as *const RECT);
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lp.0 as *mut MINMAXINFO);
+            let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            info.ptMinTrackSize = POINT { x: (640.0 * s) as i32, y: (440.0 * s) as i32 };
+        }
+        WM_TIMER => {
+            with(|a| a.on_timer(wp.0));
+        }
+        WM_APP_MSG => {
+            with(|a| a.on_worker_message());
+        }
+        WM_APP_TICK => {
+            with(|a| a.tick());
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = xy(lp);
+            with(|a| a.mouse_move(x, y));
+            let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            let _ = TrackMouseEvent(&mut t);
+        }
+        WM_MOUSELEAVE_ => {
+            with(|a| {
+                a.hover = Id::Nothing;
+                a.dirty_search = a.search_open;
+                a.dirty_settings = a.settings_open;
+                a.redraw();
+            });
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = xy(lp);
+            if let Some(Some(a)) = with(|a| a.mouse_down(x, y)) {
+                act(hwnd, a);
+            }
+        }
+        WM_LBUTTONDBLCLK => {
+            let (x, y) = xy(lp);
+            let toolbar = with(|a| a.main_layout().toolbar.contains(x, y) && a.hit_test(x, y) == Id::Nothing);
+            if toolbar == Some(true) {
+                act(hwnd, Action::ToggleMax);
+            } else if let Some(Some(a)) = with(|a| a.mouse_down(x, y)) {
+                act(hwnd, a);
+            }
+        }
+        WM_LBUTTONUP => {
+            with(|a| {
+                if a.drag != Drag::None {
+                    a.drag = Drag::None;
+                    a.schedule_save();
+                    a.invalidate();
+                }
+            });
+            let _ = ReleaseCapture();
+        }
+        WM_MBUTTONDOWN => {
+            let (x, y) = xy(lp);
+            with(|a| {
+                if a.autoscroll.take().is_none() && a.main_layout().view.contains(x, y) {
+                    a.autoscroll = Some(Autoscroll { x, y, cy: y, sticky: false, press: Instant::now(), moved: false });
+                    SetCapture(hwnd);
+                }
+                a.redraw();
+            });
+        }
+        WM_MBUTTONUP => {
+            with(|a| {
+                if let Some(s) = &mut a.autoscroll {
+                    if !s.sticky {
+                        if s.press.elapsed().as_millis() < 300 && !s.moved {
+                            s.sticky = true;
+                        } else {
+                            a.autoscroll = None;
+                        }
+                        a.redraw();
+                    }
+                }
+            });
+            let _ = ReleaseCapture();
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32;
+            let (sx, sy) = xy(lp);
+            let mut pt = POINT { x: sx as i32, y: sy as i32 };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let c = ctrl();
+            with(|a| a.wheel(pt.x as f32, pt.y as f32, delta, c));
+        }
+        WM_KEYDOWN => {
+            let (c, s) = (ctrl(), shift());
+            with(|a| a.key(wp.0 as u16, c, s));
+        }
+        WM_CHAR => {
+            with(|a| a.char_input(wp.0 as u16));
+        }
+        // We draw the composition string ourselves.
+        WM_IME_SETCONTEXT => return DefWindowProcW(hwnd, msg, wp, LPARAM(lp.0 & !(0x8000_0000u32 as isize))),
+        WM_IME_STARTCOMPOSITION => {
+            with(|a| a.place_ime());
+            return LRESULT(0);
+        }
+        WM_IME_COMPOSITION => {
+            let himc = ImmGetContext(hwnd);
+            let mut buf = [0u16; 128];
+            let n = ImmGetCompositionStringW(himc, GCS_COMPSTR, Some(buf.as_mut_ptr() as *mut _), 256);
+            let _ = ImmReleaseContext(hwnd, himc);
+            let s = String::from_utf16_lossy(&buf[..(n.max(0) as usize / 2).min(128)]);
+            with(|a| {
+                a.composing = s;
+                a.dirty_search = true;
+                a.place_ime();
+            });
+            // Falls through to DefWindowProc: the result arrives as WM_CHAR.
+            return DefWindowProcW(hwnd, msg, wp, LPARAM(lp.0 & !(GCS_COMPSTR.0 as isize)));
+        }
+        WM_IME_ENDCOMPOSITION => {
+            with(|a| {
+                a.composing.clear();
+                a.dirty_search = true;
+            });
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_CLOSE => {
+            with(|a| a.save_all());
+            let _ = DestroyWindow(hwnd);
+        }
+        WM_DESTROY => PostQuitMessage(0),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
+fn load_local_fonts(paths: &PortablePaths) {
+    let Ok(rd) = std::fs::read_dir(&paths.fonts) else { return };
+    for p in rd.flatten().map(|e| e.path()) {
+        let ext = p.extension().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if ["ttf", "ttc", "otf"].contains(&ext.as_str()) {
+            let w = widez(&p.display().to_string());
+            unsafe {
+                AddFontResourceExW(PCWSTR(w.as_ptr()), FR_PRIVATE, None);
+            }
+        }
+    }
+}
+
+unsafe fn create_window(settings: &Settings) -> Result<HWND> {
+    let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+    let class = widez("glasstxtreader_main");
+    let wc = WNDCLASSW {
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: instance,
+        hIcon: LoadIconW(Some(instance), PCWSTR(1usize as *const u16)).unwrap_or_default(),
+        hCursor: LoadCursorW(None, IDC_ARROW)?,
+        lpszClassName: PCWSTR(class.as_ptr()),
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+    let (mut x, mut y, mut w, mut h) = (120, 80, 1280, 820);
+    if let Some(r) = settings.win_rect.filter(|r| r.w >= 600 && r.h >= 400) {
+        // Pull back onto the nearest monitor.
+        let rect = RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h };
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+            let wa = info.rcWork;
+            w = r.w.min(wa.right - wa.left);
+            h = r.h.min(wa.bottom - wa.top);
+            x = r.x.clamp(wa.left, (wa.right - w).max(wa.left));
+            y = r.y.clamp(wa.top, (wa.bottom - h).max(wa.top));
+        }
+    }
+    let title = widez("glasstxtreader build 3");
+    CreateWindowExW(
+        WS_EX_NOREDIRECTIONBITMAP,
+        PCWSTR(class.as_ptr()),
+        PCWSTR(title.as_ptr()),
+        WS_OVERLAPPEDWINDOW,
+        x,
+        y,
+        w,
+        h,
+        None,
+        None,
+        Some(instance),
+        None,
+    )
+}
+
+pub fn run() -> i32 {
+    let paths = PortablePaths::from_exe();
+    paths.ensure_dirs();
+    load_local_fonts(&paths);
+    let settings = Settings::load(&paths);
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if args.first().is_some_and(|a| a.as_os_str() == "--shot") {
+            return shot::run(paths, settings, &args[1..]);
+        }
+        let (mut folder, mut file) = (PathBuf::new(), None);
+        match args.first() {
+            Some(a) if a.is_dir() => folder = a.clone(),
+            Some(a) if a.is_file() => {
+                folder = a.parent().map(Path::to_path_buf).unwrap_or_default();
+                file = Some(a.clone());
+            }
+            _ => {
+                if Path::new(&settings.last_folder).is_dir() {
+                    folder = PathBuf::from(&settings.last_folder);
+                    file = (!settings.last_file.is_empty()).then(|| PathBuf::from(&settings.last_file));
+                }
+            }
+        }
+        let maximized = settings.maximized;
+        let hwnd = match create_window(&settings) {
+            Ok(h) => h,
+            Err(e) => {
+                paths.log(&format!("CreateWindowExW failed: {e}"));
+                return 1;
+            }
+        };
+        let scale = (GetDpiForWindow(hwnd).max(96) as f32 / 96.0).clamp(0.5, 4.0);
+        let gfx = match Gfx::new(Some(hwnd), scale) {
+            Ok(g) => g,
+            Err(e) => {
+                paths.log(&format!("graphics init failed: {e}"));
+                return 1;
+            }
+        };
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let mut app = App::new(hwnd, paths, settings, gfx, client.right.max(2) as f32, client.bottom.max(2) as f32);
+        app.create_surfaces();
+        APP.with(|a| *a.borrow_mut() = Some(app));
+        // Recompute the frame now that the window is fully set up.
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        let _ = ShowWindow(hwnd, if maximized { SW_MAXIMIZE } else { SW_SHOW });
+        if !folder.as_os_str().is_empty() {
+            with(|a| a.load_folder(folder, file));
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        APP.with(|a| a.borrow_mut().take());
+        msg.wParam.0 as i32
+    }
+}

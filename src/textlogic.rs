@@ -2,7 +2,6 @@
 //! encoding detection, smart reflow, natural sort (incl. Chinese
 //! chapter numerals). No platform dependencies; unit-tested.
 
-use std::cmp::Ordering;
 
 // ------------------------------------------------------------ natural sort
 fn cn_digit(ch: char) -> Option<i64> {
@@ -67,10 +66,10 @@ fn normalize_cn_numerals(name: &str) -> String {
     out
 }
 
-#[derive(Debug, PartialEq)]
-enum Part {
-    Text(String),
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
     Num(u64),
+    Text(String),
 }
 
 fn natural_parts(name: &str) -> Vec<Part> {
@@ -103,28 +102,16 @@ fn natural_parts(name: &str) -> Vec<Part> {
     parts
 }
 
-pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (pa, pb) = (natural_parts(a), natural_parts(b));
-    for i in 0..pa.len().max(pb.len()) {
-        match (pa.get(i), pb.get(i)) {
-            (None, None) => break,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(Part::Text(x)), Some(Part::Text(y))) => match x.cmp(y) {
-                Ordering::Equal => continue,
-                o => return o,
-            },
-            (Some(Part::Num(x)), Some(Part::Num(y))) => match x.cmp(y) {
-                Ordering::Equal => continue,
-                o => return o,
-            },
-            // Same position, different kind cannot happen with the
-            // alternating split, but stay total just in case.
-            (Some(Part::Num(_)), Some(Part::Text(_))) => return Ordering::Less,
-            (Some(Part::Text(_)), Some(Part::Num(_))) => return Ordering::Greater,
-        }
-    }
-    Ordering::Equal
+/// Precomputed sort key: build it once per name, not per comparison.
+pub type NaturalKey = Vec<Part>;
+
+pub fn natural_key(name: &str) -> NaturalKey {
+    natural_parts(name)
+}
+
+#[cfg(test)]
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    natural_key(a).cmp(&natural_key(b))
 }
 
 // ------------------------------------------------------------ encoding

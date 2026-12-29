@@ -1,8 +1,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(dead_code))]
 
+mod glass;
+mod loader;
 mod search;
 mod settings;
 mod textlogic;
+mod theme;
 
 #[cfg(windows)]
 mod app;
