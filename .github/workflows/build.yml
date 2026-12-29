@@ -26,13 +26,13 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist\glasstxtreader\data | Out-Null
+          New-Item -ItemType File -Force dist\glasstxtreader\data\.keep | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\glasstxtreader.exe dist\glasstxtreader\glasstxtreader.exe
           Get-ChildItem dist\glasstxtreader -Recurse | Format-Table FullName, Length
-          Compress-Archive -Path dist\glasstxtreader -DestinationPath dist\glasstxtreader-build2.zip
-          Get-Item dist\glasstxtreader-build2.zip | Format-Table Name, Length
 
-      - name: Upload portable zip
+      - name: Upload portable package
         uses: actions/upload-artifact@v4
         with:
           name: glasstxtreader-build2
-          path: dist/glasstxtreader-build2.zip
+          path: dist/**
+          include-hidden-files: true
