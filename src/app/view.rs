@@ -137,6 +137,12 @@ impl App {
             let y = y + self.s(24.0);
             list = Rect::new(ix, y, iw, (sb.y + sb.h - pad - y).max(1.0));
         }
+        // Whole pixels, so floating copies line up exactly with the originals.
+        for w in &mut widgets {
+            w.r = Rect::new(w.r.x.round(), w.r.y.round(), w.r.w.round(), w.r.h.round());
+        }
+        let snap = |r: Rect| Rect::new(r.x.round(), r.y.round(), r.w.floor(), r.h.floor());
+        let (view, list) = (snap(view), snap(list));
         Main { sidebar, splitter, toolbar, card, view, list, widgets }
     }
 
@@ -229,6 +235,13 @@ impl App {
             body.push(Widget { id: Id::Slider(i), r: Rect::new(pad, *y, inner, self.s(34.0)), kind: Kind::Slider(info.label.into(), info.text, frac.clamp(0.0, 1.0)) });
             *y += self.s(36.0);
         };
+        section(&mut body, &mut y, "背景图片");
+        let has = !self.settings.background.is_empty();
+        let half = (inner - sp) / 2.0;
+        body.push(pill(Id::PickBackground, Rect::new(pad, y, half, bh), "导入图片…", false));
+        body.push(pill(Id::ClearBackground, Rect::new(pad + half + sp, y, half, bh), if has { "移除图片" } else { "当前：主题背景" }, false));
+        y += bh + sp;
+        slider(&mut body, &mut y, 13);
         section(&mut body, &mut y, "液态玻璃");
         for i in 0..9 {
             slider(&mut body, &mut y, i);

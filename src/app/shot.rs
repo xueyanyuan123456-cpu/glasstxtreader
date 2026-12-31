@@ -157,8 +157,7 @@ pub unsafe fn run(paths: PortablePaths, mut settings: Settings, args: &[PathBuf]
                 1 => a.open_search(),
                 2 => a.open_settings(),
                 3 => {
-                    let anchor = a.main_layout().widgets.iter().find(|w| w.id == Id::ThemeMenu).map(|w| w.r).unwrap_or_default();
-                    a.open_menu(MenuKind::Theme, anchor, "墨夜");
+                    a.open_menu(MenuKind::Theme, Id::ThemeMenu);
                 }
                 _ => {}
             }
@@ -166,6 +165,37 @@ pub unsafe fn run(paths: PortablePaths, mut settings: Settings, args: &[PathBuf]
         pump(idle);
         with(|a| save(a, &out.join(format!("{name}.bmp"))));
     }
+    // Morph frames: at t = 0 the button must sit exactly where it was.
+    for (name, ms) in [("morph-before", None), ("morph-0ms", Some(0)), ("morph-60ms", Some(60))] {
+        with(|a| {
+            a.menu = None;
+            a.settings_open = false;
+            a.search_open = false;
+            (a.width, a.height) = (1280.0, 820.0);
+            a.settings.page_theme = "teal".into();
+            a.settings.anim.enabled = true;
+            a.layers = None;
+            a.invalidate();
+            a.render();
+            if let Some(ms) = ms {
+                a.open_menu(MenuKind::Theme, Id::ThemeMenu);
+                if let Some(m) = &mut a.menu {
+                    m.motion.advance(ms as f32 / 1000.0);
+                }
+            }
+            save(a, &out.join(format!("{name}.bmp")));
+        });
+    }
+    // Imported wallpaper (one of the screenshots above reused as a picture).
+    with(|a| {
+        a.menu = None;
+        a.import_background(&out.join("morph-before.bmp"));
+        a.settings.page_theme = "white".into();
+        a.invalidate();
+        a.render();
+        a.open_settings();
+        save(a, &out.join("custom-background.bmp"));
+    });
     let _ = std::fs::write(out.join("log.txt"), log);
     APP.with(|a| a.borrow_mut().take());
     0

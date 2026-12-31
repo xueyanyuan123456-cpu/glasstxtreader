@@ -72,6 +72,9 @@ impl PortablePaths {
 pub struct Settings {
     pub glass: Glass,
     pub anim: Anim,
+    /// Imported wallpaper file name inside data/ (empty = theme colours).
+    pub background: String,
+    pub card_opacity: f32,
     /// Reading column cap in characters (0 = full width).
     pub text_width: f32,
     /// Folder search threads (0 = auto: 1 on HDD, up to 8 on SSD).
@@ -146,6 +149,8 @@ impl Default for Settings {
         Self {
             glass: Glass::default(),
             anim: Anim::default(),
+            background: String::new(),
+            card_opacity: 0.88,
             text_width: 48.0,
             search_threads: 0,
             font_size: 22.0,
@@ -181,6 +186,7 @@ impl Settings {
         s.line_spacing = s.line_spacing.clamp(1.0, 3.0);
         s.side_w = s.side_w.clamp(190.0, 900.0);
         s.search_fields = s.search_fields.clamp(1, 6);
+        s.card_opacity = s.card_opacity.clamp(0.3, 1.0);
         let g = &mut s.glass;
         g.opacity = g.opacity.clamp(0.0, 0.95);
         g.radius = g.radius.clamp(0.0, 40.0);

@@ -35,6 +35,10 @@ impl App {
         let t = self.theme();
         let g = self.settings.glass;
         self.gfx.wallpaper(&l.wall, t);
+        if let Some(img) = self.wallpaper_bitmap() {
+            self.gfx.cover(&l.wall, &img);
+        }
+        let t = self.theme();
         let _ = l.wall_back.update(&self.gfx.gpu, &l.wall.bitmap, g.blur);
         self.gfx.paint(&l.chrome, || self.gfx.image(&l.wall, 0.0, 0.0));
         let m = self.main_layout();
@@ -47,7 +51,19 @@ impl App {
         self.dirty_chrome = false;
     }
 
+    fn after_page(&mut self) {
+        self.refresh_press();
+        if std::mem::take(&mut self.hide_menu) {
+            // The real button is on screen again: drop the menu visual.
+            if let Some(s) = &self.menu_surface {
+                let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
+                self.gfx.place(s, 0.0, 0.0, 0.0);
+            }
+        }
+    }
+
     pub fn render(&mut self) {
+        self.check_scroll();
         if self.width < 2.0 || self.height < 2.0 {
             return;
         }
@@ -68,7 +84,9 @@ impl App {
             self.draw_chrome(&l);
             self.dirty_main = true;
         }
+        let mut page_drawn = false;
         if self.dirty_main {
+            page_drawn = true;
             self.rebuild_rows();
             self.gfx.paint(&l.scene, || self.draw_scene(&l));
             let _ = l.scene_back.update(&self.gfx.gpu, &l.scene.bitmap, self.settings.glass.blur);
@@ -81,6 +99,10 @@ impl App {
             self.dirty_main = false;
         }
         self.layers = Some(l);
+        // These need the layers back in place (they may render again).
+        if std::mem::take(&mut page_drawn) {
+            self.after_page();
+        }
         if std::mem::take(&mut self.dirty_search) && self.search_open {
             self.show_panel(false, None);
         }
@@ -95,14 +117,14 @@ impl App {
         let m = self.main_layout();
         gfx.image(&l.chrome, 0.0, 0.0);
         let radius = self.s(self.settings.glass.radius);
-        gfx.fill(m.card, radius, rgb(t.card, if t.dark { 0.90 } else { 0.88 }));
+        gfx.fill(m.card, radius, rgb(t.card, self.settings.card_opacity));
         gfx.stroke(m.card, radius, rgb(0xFFFFFF, if t.dark { 0.14 } else { 0.85 }));
         self.draw_document(m.view);
         self.draw_status(m.card);
-        for w in &m.widgets {
+        for w in m.widgets.iter().filter(|w| !self.hidden(w.id)) {
             self.draw_widget(w);
         }
-        if m.sidebar.is_some() {
+        if m.sidebar.is_some() && self.nav.is_none() {
             self.draw_list(m.list);
         }
         if let Some(sp) = m.splitter {
@@ -151,17 +173,44 @@ impl App {
             gfx.text(msg, view, Style::Center, rgb(t.ink, 0.55));
             return;
         }
+        if !self.page_scrolling() {
+            self.draw_text_rows(view, self.column().0, self.scroll_y);
+        }
+        let max = self.max_scroll();
+        if max > 0.0 {
+            let track = view.h - self.s(12.0);
+            let th = (track * view.h / (max + view.h)).max(self.s(36.0));
+            let ty = view.y + self.s(6.0) + (track - th) * (self.scroll_y / max).clamp(0.0, 1.0);
+            gfx.fill(Rect::new(view.x + view.w - self.s(10.0), ty, self.s(5.0), th), self.s(2.5), rgb(t.ink, 0.28));
+        }
+        if let Some(a) = self.autoscroll {
+            let r = Rect::new(a.x - self.s(15.0), a.y - self.s(15.0), self.s(30.0), self.s(30.0));
+            gfx.fill(r, self.s(15.0), rgb(t.card, 0.9));
+            gfx.stroke(r, self.s(15.0), rgb(t.accent, 1.0));
+            gfx.line(a.x, a.y - self.s(7.0), a.x, a.y + self.s(7.0), self.s(1.5), rgb(t.ink, 0.9));
+            for d in [-1.0, 1.0] {
+                let tip = a.y + d * self.s(8.0);
+                gfx.line(a.x - self.s(4.0), tip - d * self.s(4.0), a.x, tip, self.s(1.5), rgb(t.ink, 0.9));
+                gfx.line(a.x + self.s(4.0), tip - d * self.s(4.0), a.x, tip, self.s(1.5), rgb(t.ink, 0.9));
+            }
+        }
+    }
+
+    /// Visible text rows for `scroll` inside `view` (window or layer px).
+    pub fn draw_text_rows(&self, view: Rect, x: f32, scroll: f32) {
+        let gfx = &self.gfx;
+        let t = self.theme();
         let Some(format) = gfx.body_format(self.font_px()) else { return };
         let Some(ink) = gfx.brush(rgb(t.ink, 1.0)) else { return };
-        let (x, w) = self.column();
+        let w = self.column().1;
         let (rh, font) = (self.row_h(), self.font_px());
         let lead = (rh - font * 1.15) / 2.0;
-        let first = (((self.scroll_y - self.s(16.0)) / rh).floor().max(0.0) as usize).saturating_sub(1);
+        let first = (((scroll - self.s(16.0)) / rh).floor().max(0.0) as usize).saturating_sub(1);
         let last = (first + (view.h / rh) as usize + 4).min(self.rows.len());
         gfx.clip(view);
         for ri in first..last {
             let row = self.rows[ri];
-            let y = (view.y + self.s(16.0) + ri as f32 * rh - self.scroll_y).round();
+            let y = (view.y + self.s(16.0) + ri as f32 * rh - scroll);
             if self.match_line == Some(row.line) {
                 gfx.fill(Rect::new(x - self.s(8.0), y, w + self.s(16.0), rh), self.s(6.0), rgb(t.accent, 0.18));
             }
@@ -172,7 +221,19 @@ impl App {
             let text = wide(&seg);
             // SAFETY: plain DirectWrite/D2D calls on live objects.
             unsafe {
-                let Ok(layout) = gfx.dwrite.CreateTextLayout(&text, &format, w * 2.0, rh * 2.0) else { continue };
+                let cached = self.layout_cache.borrow().get(&(row.line, row.start)).cloned();
+                let layout = match cached {
+                    Some(l) => l,
+                    None => {
+                        let Ok(l) = gfx.dwrite.CreateTextLayout(&text, &format, w * 2.0, rh * 2.0) else { continue };
+                        let mut cache = self.layout_cache.borrow_mut();
+                        if cache.len() > 4000 {
+                            cache.clear();
+                        }
+                        cache.insert((row.line, row.start), l.clone());
+                        l
+                    }
+                };
                 if let Some(ranges) = self.highlights.get(&row.line) {
                     for &(a, b) in ranges {
                         let (a, b) = (a.max(row.start), b.min(row.end));
@@ -191,36 +252,23 @@ impl App {
                         }
                     }
                 }
-                gfx.gpu.d2d.DrawTextLayout(Vector2 { X: x, Y: y + lead }, &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                gfx.gpu.d2d.DrawTextLayout(Vector2 { X: x, Y: y + lead }, &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
             }
         }
         gfx.unclip();
-        let max = self.max_scroll();
-        if max > 0.0 {
-            let track = view.h - self.s(12.0);
-            let th = (track * view.h / (max + view.h)).max(self.s(36.0));
-            let ty = view.y + self.s(6.0) + (track - th) * (self.scroll_y / max).clamp(0.0, 1.0);
-            gfx.fill(Rect::new(view.x + view.w - self.s(10.0), ty, self.s(5.0), th), self.s(2.5), rgb(t.ink, 0.28));
-        }
-        if let Some(a) = self.autoscroll {
-            let r = Rect::new(a.x - self.s(15.0), a.y - self.s(15.0), self.s(30.0), self.s(30.0));
-            gfx.fill(r, self.s(15.0), rgb(t.card, 0.9));
-            gfx.stroke(r, self.s(15.0), rgb(t.accent, 1.0));
-            gfx.text("↕", r, Style::Center, rgb(t.ink, 0.9));
-        }
     }
 
     /// Virtualised: only visible rows are drawn.
-    fn draw_list(&self, list: Rect) {
+    pub fn draw_rows(&self, list: Rect, scroll: f32) {
         let gfx = &self.gfx;
         let t = self.theme();
         let rh = self.s(ROW_H);
         gfx.clip(list);
-        let first = (self.list_scroll / rh).max(0.0) as usize;
+        let first = (scroll / rh).max(0.0) as usize;
         let last = (first + (list.h / rh) as usize + 2).min(self.entries.len());
         for i in first..last {
             let e = &self.entries[i];
-            let r = Rect::new(list.x, list.y + i as f32 * rh - self.list_scroll + self.s(2.0), list.w - self.s(8.0), rh - self.s(4.0));
+            let r = Rect::new(list.x, list.y + i as f32 * rh - scroll + self.s(2.0), list.w - self.s(8.0), rh - self.s(4.0));
             let current = !e.is_dir && e.path == self.current_path;
             let radius = self.s(12.0);
             if current {
@@ -241,6 +289,14 @@ impl App {
             gfx.text(&sub, Rect::new(title.x, r.y + self.s(26.0), title.w, self.s(18.0)), Style::Small, rgb(t.ink, 0.55));
         }
         gfx.unclip();
+    }
+
+    fn draw_list(&self, list: Rect) {
+        let gfx = &self.gfx;
+        let t = self.theme();
+        if !self.list_scrolling() {
+            self.draw_rows(list, self.list_scroll);
+        }
         let max = self.list_max();
         if max > 0.0 {
             let th = (list.h * list.h / (max + list.h)).max(self.s(32.0));
@@ -249,7 +305,7 @@ impl App {
         }
     }
 
-    fn draw_widget(&self, w: &Widget) {
+    pub fn draw_widget(&self, w: &Widget) {
         let gfx = &self.gfx;
         let t = self.theme();
         let r = w.r;
@@ -264,7 +320,7 @@ impl App {
                     gfx.fill(r, radius, rgb(0xFFFFFF, if hover { base + 0.25 } else { base }));
                 }
                 gfx.stroke(r, radius, rgb(0xFFFFFF, if t.dark { 0.18 } else { 0.8 }));
-                gfx.text(label, r, Style::Center, if *active { rgb(0xFFFFFF, 1.0) } else { rgb(t.ink, 0.95) });
+                self.draw_icon(label, r, if *active { rgb(0xFFFFFF, 1.0) } else { rgb(t.ink, 0.95) });
             }
             Kind::Label(s, style) => gfx.text(s, r, *style, rgb(t.ink, if *style == Style::Small { 0.62 } else { 0.92 })),
             Kind::Slider(label, value, frac) => {
@@ -418,7 +474,10 @@ impl App {
     }
 
     // ------------------------------------------------------ menus
-    pub fn open_menu(&mut self, kind: MenuKind, anchor: Rect, label: &str) {
+    pub fn open_menu(&mut self, kind: MenuKind, anchor_id: Id) {
+        self.end_press();
+        self.end_scroll();
+        let Some(anchor) = self.main_layout().widgets.iter().find(|w| w.id == anchor_id).map(|w| w.r) else { return };
         let rect = self.menu_rect(kind, anchor);
         let m = self.s(48.0);
         let x0 = (rect.x.min(anchor.x) - m).max(0.0).floor();
@@ -438,10 +497,8 @@ impl App {
         if !morph {
             motion.finish();
         }
-        self.gfx.paint(&icon, || {
-            self.gfx.text(label, Rect::new(0.0, 0.0, anchor.w, anchor.h), Style::Center, rgb(self.theme().ink, 1.0))
-        });
-        self.menu = Some(Menu { kind, anchor, rect, motion, region: Rect::new(x0, y0, x1 - x0, y1 - y0), content, icon });
+        self.menu = Some(Menu { kind, anchor, anchor_id, rect, motion, region: Rect::new(x0, y0, x1 - x0, y1 - y0), content, icon });
+        self.paint_menu_icon();
         self.paint_menu_content();
         self.present_menu();
         if let Some(s) = &self.menu_surface {
@@ -452,6 +509,20 @@ impl App {
                 self.gfx.animate_in(s, r.x, r.y, &a);
             }
         }
+        self.redraw();
+    }
+
+    /// An exact picture of the anchor button, wallpaper under it included,
+    /// so the first and last morph frames match the page pixel for pixel.
+    pub fn paint_menu_icon(&self) {
+        let (Some(menu), Some(l)) = (&self.menu, &self.layers) else { return };
+        let Some(w) = self.main_layout().widgets.into_iter().find(|w| w.id == menu.anchor_id) else { return };
+        let a = menu.anchor;
+        let local = Widget { id: Id::Nothing, r: Rect::new(0.0, 0.0, a.w, a.h), kind: w.kind };
+        self.gfx.paint(&menu.icon, || {
+            self.gfx.image(&l.chrome, -a.x, -a.y);
+            self.draw_widget(&local);
+        });
     }
 
     pub fn paint_menu_content(&self) {
@@ -465,7 +536,7 @@ impl App {
                     self.gfx.fill(r, self.s(9.0), rgb(t.accent, 0.22));
                 }
                 if *on {
-                    self.gfx.text("✓", Rect::new(r.x + self.s(8.0), r.y, self.s(20.0), r.h), Style::Bold, rgb(t.accent, 1.0));
+                    self.draw_icon("✓", Rect::new(r.x + self.s(8.0), r.y, self.s(20.0), r.h), rgb(t.accent, 1.0));
                 }
                 self.gfx.text(name, Rect::new(r.x + self.s(32.0), r.y, r.w - self.s(36.0), r.h), Style::Ui, rgb(t.ink, 1.0));
             }
@@ -530,9 +601,9 @@ impl App {
     }
 
     pub fn drop_menu(&mut self) {
-        self.menu = None;
-        if let Some(s) = &self.menu_surface {
-            self.gfx.fade(s, &[(0.0, 1.0), (0.1, 0.0)]);
+        if self.menu.take().is_some() {
+            self.hide_menu = true;
+            self.dirty_main = true;
         }
     }
 

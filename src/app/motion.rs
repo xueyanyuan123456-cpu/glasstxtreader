@@ -1,0 +1,415 @@
+//! Motion that DWM runs for us: button press, folder push/pop and wheel
+//! scrolling. The app renders each picture once; no per-frame redraw.
+
+use super::gfx::{Surface, Style};
+use super::{App, Id};
+use crate::glass::renderer::Layer;
+use crate::glass::spring::Rect;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::DirectComposition::IDCompositionVisual2;
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+
+pub const TIMER_PRESS: usize = 5;
+pub const TIMER_NAV: usize = 6;
+pub const TIMER_SCROLL: usize = 7;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pane {
+    Page,
+    List,
+}
+
+pub struct NativeScroll {
+    pane: Pane,
+    from: f32,
+    to: f32,
+    start: std::time::Instant,
+    speed: f32,
+    /// Anything that changes the picture ends the hand-off.
+    key: u64,
+    /// Which surface of the pair is showing.
+    front: usize,
+}
+
+pub struct Nav {
+    back: bool,
+    running: bool,
+}
+
+pub struct Press {
+    pub id: Id,
+    pub released: bool,
+}
+
+/// Clip containers and their swap chains.
+#[derive(Default)]
+pub struct Panes {
+    pub page_box: Option<IDCompositionVisual2>,
+    pub page: [Option<Surface>; 2],
+    pub list_box: Option<IDCompositionVisual2>,
+    pub list: [Option<Surface>; 2],
+}
+
+/// Imported wallpaper: (file name, decoded bitmap).
+pub type Wallpaper = Option<(String, Option<ID2D1Bitmap1>)>;
+
+impl App {
+    fn native_ok(&self) -> bool {
+        self.gfx.comp.is_some() && self.settings.anim.enabled
+    }
+
+    /// The widget a floating visual is currently standing in for.
+    pub fn hidden(&self, id: Id) -> bool {
+        id != Id::Nothing
+            && (self.press.as_ref().is_some_and(|p| p.id == id) || self.menu.as_ref().is_some_and(|m| m.anchor_id == id))
+    }
+
+    // ------------------------------------------------------ press
+    /// Button picture with a margin so the spring overshoot is not cut.
+    fn press_layer(&self, id: Id) -> Option<(Layer, Rect)> {
+        let m = 4.0;
+        let w = self.main_layout().widgets.into_iter().find(|w| w.id == id)?;
+        let out = Rect::new(w.r.x - m, w.r.y - m, w.r.w + m * 2.0, w.r.h + m * 2.0);
+        let layer = self.gfx.gpu.layer(out.w as u32, out.h as u32).ok()?;
+        let local = super::view::Widget { id: w.id, r: Rect::new(m, m, w.r.w, w.r.h), kind: w.kind };
+        self.gfx.paint(&layer, || self.draw_widget(&local));
+        Some((layer, out))
+    }
+
+    /// Redraw the floating copy (labels change on click).
+    pub fn refresh_press(&mut self) {
+        let Some(id) = self.press.as_ref().map(|p| p.id) else { return };
+        match self.press_layer(id) {
+            Some((layer, r)) => {
+                if let Some(s) = &mut self.press_surface {
+                    self.device_lost |= !self.gfx.present(s, &layer);
+                    self.gfx.move_to(s, r.x, r.y);
+                }
+            }
+            None => self.end_press(),
+        }
+    }
+
+    pub fn start_press(&mut self, id: Id) {
+        self.end_press();
+        self.press = Some(Press { id, released: false });
+        if !self.native_ok() {
+            return;
+        }
+        let Some((layer, r)) = self.press_layer(id) else { return };
+        if let Some(s) = &mut self.press_surface {
+            self.device_lost |= !self.gfx.present(s, &layer);
+            let _ = unsafe { DwmFlush() };
+            self.gfx.place(s, r.x, r.y, 1.0);
+            self.gfx.scale_to(s, 1.0, 0.86, 0.18, 0.9);
+        }
+        self.redraw();
+    }
+
+    /// Let go: bounce back to full size, then hand back to the main layer.
+    pub fn release_press(&mut self) {
+        let native = self.native_ok();
+        let Some(p) = &mut self.press else { return };
+        p.released = true;
+        if let (true, Some(s)) = (native, &self.press_surface) {
+            self.gfx.scale_to(s, 0.86, 1.0, 0.3, 0.5);
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_PRESS, 600, None);
+            }
+        } else {
+            self.end_press();
+        }
+    }
+
+    pub fn end_press(&mut self) {
+        if self.press.take().is_none() {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PRESS);
+        }
+        // Show the real button first, then drop the copy on top of it.
+        self.redraw();
+        self.render();
+        if let Some(s) = &self.press_surface {
+            let _ = unsafe { DwmFlush() };
+            self.gfx.place(s, 0.0, 0.0, 0.0);
+        }
+    }
+
+    // ------------------------------------------------------ list / page pictures
+    fn list_layer(&self, list: Rect, scroll: f32, height: f32) -> Option<Layer> {
+        let layer = self.gfx.gpu.layer(list.w as u32, height as u32).ok()?;
+        self.gfx.paint(&layer, || self.draw_rows(Rect::new(0.0, 0.0, list.w, height), scroll));
+        Some(layer)
+    }
+
+    fn page_layer(&self, view: Rect, scroll: f32, height: f32) -> Option<Layer> {
+        let layer = self.gfx.gpu.layer(view.w as u32, height as u32).ok()?;
+        self.gfx.paint(&layer, || self.draw_text_rows(Rect::new(0.0, 0.0, view.w, height), self.column().0 - view.x, scroll));
+        Some(layer)
+    }
+
+    // ------------------------------------------------------ folder push / pop
+    /// Freeze the old list on screen until the new folder has been read.
+    pub fn begin_nav(&mut self, back: bool) {
+        self.end_scroll();
+        self.end_nav();
+        let list = self.main_layout().list;
+        if !self.native_ok() || self.entries.is_empty() || list.w < 2.0 {
+            return;
+        }
+        let Some(layer) = self.list_layer(list, self.list_scroll, list.h) else { return };
+        let Some(boxv) = self.panes.list_box.clone() else { return };
+        self.gfx.set_container(&boxv, list);
+        if let [Some(a), Some(b)] = &mut self.panes.list {
+            self.device_lost |= !self.gfx.present(a, &layer);
+            let _ = unsafe { DwmFlush() };
+            self.gfx.set(a, 0.0, 0.0, 1.0);
+            self.gfx.set(b, 0.0, 0.0, 0.0);
+            self.gfx.commit();
+            self.nav = Some(Nav { back, running: false });
+            self.redraw();
+        }
+    }
+
+    pub fn run_nav(&mut self) {
+        let Some(nav) = &self.nav else { return };
+        let back = nav.back;
+        let list = self.main_layout().list;
+        let Some(layer) = self.list_layer(list, self.list_scroll, list.h) else { return self.end_nav() };
+        let a = self.settings.anim;
+        if let [Some(old), Some(new)] = &mut self.panes.list {
+            self.device_lost |= !self.gfx.present(new, &layer);
+            let _ = unsafe { DwmFlush() };
+            let w = list.w;
+            // Deeper: new slides in from the right. Back: the reverse.
+            let (new_from, old_to) = if back { (-0.35 * w, w) } else { (w, -0.35 * w) };
+            self.gfx.slide(new, (new_from, 0.0), (0.0, 1.0), &a);
+            self.gfx.slide(old, (0.0, old_to), (1.0, 0.0), &a);
+            self.gfx.commit();
+        }
+        if let Some(n) = &mut self.nav {
+            n.running = true;
+        }
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_NAV, (a.duration * 1700.0) as u32, None);
+        }
+    }
+
+    pub fn end_nav(&mut self) {
+        if self.nav.take().is_none() {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_NAV);
+        }
+        self.redraw();
+        self.render();
+        let _ = unsafe { DwmFlush() };
+        for s in self.panes.list.iter().flatten() {
+            self.gfx.set(s, 0.0, 0.0, 0.0);
+        }
+        self.gfx.commit();
+    }
+
+    pub fn nav_running(&self) -> bool {
+        self.nav.as_ref().is_some_and(|n| n.running)
+    }
+
+    // ------------------------------------------------------ native scroll
+    fn scroll_key(&self, pane: Pane) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.width as u32, self.height as u32, &self.settings.page_theme).hash(&mut h);
+        match pane {
+            Pane::Page => (self.rows.len(), self.rows_key, self.match_line, &self.terms, &self.doc_path).hash(&mut h),
+            Pane::List => (self.entries.len(), &self.folder, &self.current_path).hash(&mut h),
+        }
+        h.finish()
+    }
+
+    pub fn page_scrolling(&self) -> bool {
+        self.nscroll.as_ref().is_some_and(|s| s.pane == Pane::Page)
+    }
+    pub fn list_scrolling(&self) -> bool {
+        self.nscroll.as_ref().is_some_and(|s| s.pane == Pane::List)
+    }
+
+    /// Wheel scroll as one compositor animation. False = caller should
+    /// scroll the ordinary way (an overlay needs the live picture, the
+    /// jump is huge, or animations are off).
+    pub fn wheel_native(&mut self, pane: Pane, delta: f32) -> bool {
+        if !self.native_ok() || self.settings_open || self.search_open || self.menu.is_some() || self.autoscroll.is_some() || self.nav.is_some() {
+            return false;
+        }
+        let m = self.main_layout();
+        let (view, max, current, boxv) = match pane {
+            Pane::Page => (m.view, self.max_scroll(), self.scroll_y, self.panes.page_box.clone()),
+            Pane::List => (m.list, self.list_max(), self.list_scroll, self.panes.list_box.clone()),
+        };
+        let Some(boxv) = boxv else { return false };
+        if view.w < 2.0 || (pane == Pane::Page && self.rows.is_empty()) {
+            return false;
+        }
+        if self.nscroll.as_ref().is_some_and(|s| s.pane != pane) {
+            self.end_scroll();
+        }
+        // Where the picture is right now, and where it was heading.
+        let (from, target, front) = match &self.nscroll {
+            Some(s) => {
+                let k = (-s.speed * s.start.elapsed().as_secs_f32()).exp();
+                (s.to + (s.from - s.to) * k, s.to, s.front)
+            }
+            None => (current, current, 1),
+        };
+        let to = (target + delta).clamp(0.0, max);
+        if (to - from).abs() < 0.5 {
+            return true;
+        }
+        let top = from.min(to).floor();
+        let height = (view.h + (to - from).abs()).ceil() + 2.0;
+        if height > view.h * 5.0 {
+            return false;
+        }
+        let layer = match pane {
+            Pane::Page => self.page_layer(view, top, height),
+            Pane::List => self.list_layer(view, top, height),
+        };
+        let Some(layer) = layer else { return false };
+        let speed = self.settings.anim.scroll_speed;
+        let back = 1 - front;
+        let pair = match pane {
+            Pane::Page => &mut self.panes.page,
+            Pane::List => &mut self.panes.list,
+        };
+        let [a, b] = pair;
+        let (Some(a), Some(b)) = (a, b) else { return false };
+        let (show, hide) = if back == 0 { (a, b) } else { (b, a) };
+        self.device_lost |= !self.gfx.present(show, &layer);
+        let _ = unsafe { DwmFlush() };
+        self.gfx.set_container(&boxv, view);
+        // One commit swaps the pictures, so no frame shows a mismatch.
+        self.gfx.set(show, 0.0, top - from, 1.0);
+        self.gfx.ease_y(show, top - from, top - to, speed);
+        self.gfx.set_opacity(hide, 0.0);
+        self.gfx.commit();
+        match pane {
+            Pane::Page => {
+                self.scroll_y = to;
+                self.scroll_target = to;
+            }
+            Pane::List => {
+                self.list_scroll = to;
+                self.list_target = to;
+            }
+        }
+        let key = self.scroll_key(pane);
+        self.nscroll = Some(NativeScroll { pane, from, to, start: std::time::Instant::now(), speed, key, front: back });
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_SCROLL, (7000.0 / speed) as u32 + 30, None);
+        }
+        self.redraw();
+        true
+    }
+
+    /// Called before drawing: give up the hand-off if the picture changed.
+    pub fn check_scroll(&mut self) {
+        let stale = self.nscroll.as_ref().is_some_and(|s| {
+            let now = if s.pane == Pane::Page { self.scroll_y } else { self.list_scroll };
+            now != s.to || self.scroll_key(s.pane) != s.key || self.search_open || self.settings_open || self.menu.is_some()
+        });
+        if stale {
+            self.end_scroll();
+        }
+    }
+
+    pub fn end_scroll(&mut self) {
+        let Some(s) = self.nscroll.take() else { return };
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_SCROLL);
+        }
+        self.redraw();
+        self.render();
+        let _ = unsafe { DwmFlush() };
+        let pair = if s.pane == Pane::Page { &self.panes.page } else { &self.panes.list };
+        for surface in pair.iter().flatten() {
+            self.gfx.set_opacity(surface, 0.0);
+        }
+        self.gfx.commit();
+    }
+
+    // ------------------------------------------------------ wallpaper
+    pub fn wallpaper_bitmap(&mut self) -> Option<ID2D1Bitmap1> {
+        let name = self.settings.background.clone();
+        if name.is_empty() {
+            return None;
+        }
+        if self.wallpaper.as_ref().is_none_or(|w| w.0 != name) {
+            let loaded = self.gfx.load_image(&self.paths.data.join(&name));
+            if let Err(e) = &loaded {
+                self.paths.log(&format!("background {name}: {e}"));
+            }
+            self.wallpaper = Some((name, loaded.ok()));
+        }
+        self.wallpaper.as_ref().and_then(|w| w.1.clone())
+    }
+
+    /// Copy the picture into data/ so it survives moving the original.
+    pub fn import_background(&mut self, source: &std::path::Path) {
+        let ext = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "img".into());
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let name = format!("background-{stamp}.{ext}");
+        let target = self.paths.data.join(&name);
+        if let Err(e) = std::fs::copy(source, &target) {
+            self.paths.log(&format!("import background: {e}"));
+            return self.show_toast("无法复制图片".into());
+        }
+        if let Err(e) = self.gfx.load_image(&target) {
+            self.paths.log(&format!("decode background: {e}"));
+            let _ = std::fs::remove_file(&target);
+            return self.show_toast("无法解码这张图片".into());
+        }
+        self.clear_background();
+        self.settings.background = name;
+        self.invalidate();
+        self.schedule_save();
+    }
+
+    pub fn clear_background(&mut self) {
+        let old = std::mem::take(&mut self.settings.background);
+        // Only ever delete copies this function made.
+        if old.starts_with("background-") {
+            let _ = std::fs::remove_file(self.paths.data.join(old));
+        }
+        self.wallpaper = None;
+        self.invalidate();
+        self.schedule_save();
+    }
+
+    /// Icons drawn as lines: symbol glyphs would need a fallback font.
+    pub fn draw_icon(&self, label: &str, r: Rect, color: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F) {
+        let (cx, cy, u) = (r.x + r.w / 2.0, r.y + r.h / 2.0, self.s(5.0));
+        let w = self.s(1.4);
+        let g = &self.gfx;
+        match label {
+            "☰" => {
+                for dy in [-u * 0.8, 0.0, u * 0.8] {
+                    g.line(cx - u * 1.1, cy + dy, cx + u * 1.1, cy + dy, w, color);
+                }
+            }
+            "✕" => {
+                g.line(cx - u, cy - u, cx + u, cy + u, w, color);
+                g.line(cx - u, cy + u, cx + u, cy - u, w, color);
+            }
+            "─" | "—" => g.line(cx - u, cy, cx + u, cy, w, color),
+            "□" => g.stroke(Rect::new(cx - u, cy - u, u * 2.0, u * 2.0), self.s(1.0), color),
+            "✓" => {
+                g.line(cx - u, cy, cx - u * 0.3, cy + u * 0.7, w, color);
+                g.line(cx - u * 0.3, cy + u * 0.7, cx + u, cy - u * 0.7, w, color);
+            }
+            _ => g.text(label, r, Style::Center, color),
+        }
+    }
+}

@@ -5,6 +5,7 @@ mod draw;
 mod field;
 pub mod gfx;
 mod input;
+mod motion;
 mod shot;
 mod view;
 
@@ -71,6 +72,8 @@ pub enum Id {
     MorphToggle,
     Threads,
     ResetLook,
+    PickBackground,
+    ClearBackground,
     MenuItem(usize),
 }
 
@@ -84,6 +87,7 @@ pub enum MenuKind {
 pub struct Menu {
     pub kind: MenuKind,
     pub anchor: Rect,
+    pub anchor_id: Id,
     pub rect: Rect,
     pub motion: Motion,
     /// Morph region in window px (popup + button + margin).
@@ -100,6 +104,7 @@ pub enum Action {
     Close,
     DragWindow,
     PickFolder,
+    PickImage,
 }
 
 enum Msg {
@@ -243,7 +248,15 @@ pub struct App {
     want: Want,
     pub rows: Vec<Row>,
     rows_key: (u32, u32, usize),
-    pub layout_cache: HashMap<(usize, usize), windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
+    pub layout_cache: std::cell::RefCell<HashMap<(usize, usize), windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>>,
+    // compositor motion
+    pub press: Option<motion::Press>,
+    pub press_surface: Option<Surface>,
+    pub panes: motion::Panes,
+    pub nav: Option<motion::Nav>,
+    pub nscroll: Option<motion::NativeScroll>,
+    pub wallpaper: motion::Wallpaper,
+    pub hide_menu: bool,
     pub highlights: HashMap<usize, Vec<(usize, usize)>>,
     // scrolling
     pub scroll_y: f32,
@@ -349,7 +362,14 @@ impl App {
             want: Want::default(),
             rows: Vec::new(),
             rows_key: (0, 0, 0),
-            layout_cache: HashMap::new(),
+            layout_cache: Default::default(),
+            press: None,
+            press_surface: None,
+            panes: Default::default(),
+            nav: None,
+            nscroll: None,
+            wallpaper: None,
+            hide_menu: false,
             highlights: HashMap::new(),
             scroll_y: 0.0,
             scroll_target: 0.0,
@@ -412,6 +432,9 @@ impl App {
     pub fn load_folder(&mut self, folder: PathBuf, want: Option<PathBuf>) {
         self.save_line_pos();
         self.cancel_search();
+        if !self.folder.as_os_str().is_empty() && folder != self.folder {
+            self.begin_nav(self.folder.starts_with(&folder));
+        }
         self.folder_seq += 1;
         self.doc_seq += 1; // drop any in-flight document
         self.folder = folder.clone();
@@ -483,6 +506,7 @@ impl App {
                     }
                     self.schedule_save();
                     self.redraw();
+                    self.run_nav();
                 }
                 Msg::Doc { seq, doc } if seq == self.doc_seq => self.document_ready(doc),
                 // Everything in between is collected by the 100 ms timer, so
@@ -503,7 +527,7 @@ impl App {
         self.doc_path = PathBuf::new();
         self.doc_loading = false;
         self.rows.clear();
-        self.layout_cache.clear();
+        self.layout_cache.get_mut().clear();
         self.highlights.clear();
         self.match_line = None;
         self.scroll_y = 0.0;
@@ -560,7 +584,7 @@ impl App {
         self.doc = doc;
         self.doc_path = self.current_path.clone();
         self.doc_loading = false;
-        self.layout_cache.clear();
+        self.layout_cache.get_mut().clear();
         self.rows_key = (0, 0, 0);
         self.rebuild_rows();
         let by_chars = self.want.chars.map(|c| self.doc.prefix.partition_point(|&p| p <= c).saturating_sub(1));
@@ -635,7 +659,7 @@ impl App {
         }
         let anchor = (!self.rows.is_empty()).then(|| self.top_line());
         self.rows_key = key;
-        self.layout_cache.clear();
+        self.layout_cache.get_mut().clear();
         let mut rows = Vec::with_capacity(self.doc.lines.len());
         for (n, line) in self.doc.lines.iter().enumerate() {
             wrap_line(n, line, font, width, &mut rows);
@@ -962,6 +986,7 @@ impl App {
             9 => ("弹簧时长 秒", a.duration, 0.1, 0.8, 0.01),
             10 => ("阻尼(越小越弹)", a.damping, 0.4, 1.0, 0.01),
             11 => ("滚动跟手速度", a.scroll_speed, 6.0, 60.0, 1.0),
+            13 => ("正文卡片不透明度", self.settings.card_opacity, 0.3, 1.0, 0.02),
             _ => ("正文宽度(字)", self.settings.text_width, 0.0, 90.0, 2.0),
         };
         let text = if i == 12 && value < 1.0 {
@@ -996,12 +1021,13 @@ impl App {
             9 => a.duration = v,
             10 => a.damping = v,
             11 => a.scroll_speed = v,
+            13 => self.settings.card_opacity = v,
             _ => {
                 self.settings.text_width = v;
                 self.rebuild_rows();
             }
         }
-        if i < 9 {
+        if i < 9 || i == 13 {
             self.invalidate();
         } else {
             self.dirty_settings = true;

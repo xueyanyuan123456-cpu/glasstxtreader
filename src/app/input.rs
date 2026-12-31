@@ -3,7 +3,6 @@
 use super::gfx::{widez, Gfx};
 use super::view::ROW_H;
 use super::*;
-use crate::glass::spring::Rect;
 use crate::settings::WinRect;
 use std::cell::RefCell;
 use std::path::Path;
@@ -49,12 +48,19 @@ impl App {
         for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface] {
             *s = None;
         }
+        self.press = None;
+        self.press_surface = None;
+        self.nav = None;
+        self.nscroll = None;
+        self.panes = Default::default();
+        self.wallpaper = None; // bitmaps belong to the old device
+        self.panel_cache = Default::default();
         self.gfx.comp = None; // one composition target per window
         match Gfx::new(Some(self.hwnd), self.scale) {
             Ok(g) => {
                 self.gfx = g;
                 self.create_surfaces();
-                self.layout_cache.clear();
+                self.layout_cache.get_mut().clear();
                 self.invalidate();
                 self.render();
             }
@@ -65,6 +71,15 @@ impl App {
     fn create_surfaces(&mut self) {
         // Creation order is stacking order.
         self.main_surface = self.gfx.surface(self.width as u32, self.height as u32);
+        self.panes.page_box = self.gfx.container();
+        if let Some(b) = &self.panes.page_box {
+            self.panes.page = [self.gfx.surface_in(b), self.gfx.surface_in(b)];
+        }
+        self.panes.list_box = self.gfx.container();
+        if let Some(b) = &self.panes.list_box {
+            self.panes.list = [self.gfx.surface_in(b), self.gfx.surface_in(b)];
+        }
+        self.press_surface = self.gfx.surface(2, 2);
         self.search_surface = self.gfx.surface(2, 2);
         self.settings_surface = self.gfx.surface(2, 2);
         self.menu_surface = self.gfx.surface(2, 2);
@@ -98,6 +113,9 @@ impl App {
         if w == 0 || h == 0 {
             return;
         }
+        self.end_press();
+        self.end_nav();
+        self.end_scroll();
         (self.width, self.height) = (w as f32, h as f32);
         self.menu = None;
         if let Some(s) = &self.menu_surface {
@@ -153,14 +171,6 @@ impl App {
             return if x > m.view.x + m.view.w - self.s(14.0) { Id::Scrollbar } else { Id::Card };
         }
         Id::Nothing
-    }
-
-    /// Anchor rect and label of the widget that opens a menu.
-    fn anchor(&self, id: Id) -> Option<(Rect, String)> {
-        self.main_layout().widgets.into_iter().find(|w| w.id == id).map(|w| match w.kind {
-            view::Kind::Pill(label, _) => (w.r, label),
-            _ => (w.r, String::new()),
-        })
     }
 
     fn set_font(&mut self, v: f32) {
@@ -223,10 +233,8 @@ impl App {
                     Id::SortMenu => MenuKind::Sort,
                     _ => MenuKind::Theme,
                 };
-                if let Some((r, label)) = self.anchor(id) {
-                    self.hover = Id::Nothing;
-                    self.open_menu(kind, r, &label);
-                }
+                self.hover = Id::Nothing;
+                self.open_menu(kind, id);
             }
             Id::SearchToggle => {
                 if self.search_open {
@@ -314,6 +322,8 @@ impl App {
                 self.schedule_save();
             }
             Id::ResetLook => self.reset_look(),
+            Id::PickBackground => return Some(Action::PickImage),
+            Id::ClearBackground => self.clear_background(),
             _ => {}
         }
         None
@@ -321,6 +331,9 @@ impl App {
 
     fn mouse_down(&mut self, x: f32, y: f32) -> Option<Action> {
         self.mouse = (x, y);
+        if self.nav_running() {
+            self.end_nav();
+        }
         if self.autoscroll.take().is_some() {
             self.redraw();
             return None;
@@ -331,6 +344,9 @@ impl App {
             self.close_menu();
             if let Id::MenuItem(i) = id {
                 self.menu_pick(kind, i);
+                // The button's label or colours may have changed.
+                self.render();
+                self.paint_menu_icon();
             }
             return None;
         }
@@ -338,6 +354,19 @@ impl App {
             self.close_settings();
             return None;
         }
+        // Plain buttons act on release, after the press animation.
+        let button = self.main_layout().widgets.iter().any(|w| w.id == id && w.r.contains(x, y))
+            && !(self.settings_open && self.settings_panel().rect.contains(x, y))
+            && !(self.search_open && self.search_panel().rect.contains(x, y));
+        if button {
+            self.end_scroll();
+            self.start_press(id);
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            return None;
+        }
+        self.end_scroll();
         match id {
             Id::Splitter => self.drag = Drag::Splitter,
             Id::Scrollbar => self.drag = Drag::Scrollbar,
@@ -361,6 +390,42 @@ impl App {
         }
         self.drag_to(x, y);
         None
+    }
+
+    fn mouse_up(&mut self) -> Option<Action> {
+        if self.drag != Drag::None {
+            self.drag = Drag::None;
+            self.schedule_save();
+            self.invalidate();
+        }
+        let id = self.press.as_ref().filter(|p| !p.released).map(|p| p.id)?;
+        if self.hit_test(self.mouse.0, self.mouse.1) != id {
+            self.release_press(); // dragged off: cancel
+            return None;
+        }
+        // Menus take the button over themselves; others bounce back.
+        if matches!(id, Id::EncodingMenu | Id::SortMenu | Id::ThemeMenu | Id::Min | Id::Max | Id::Close | Id::OpenFolder) {
+            self.end_press();
+            self.click(id)
+        } else {
+            let action = self.click(id);
+            self.release_press();
+            action
+        }
+    }
+
+    fn cursor(&self) {
+        let cursor = match self.hover {
+            Id::Splitter => IDC_SIZEWE,
+            Id::Field(_) => IDC_IBEAM,
+            Id::Nothing | Id::Card | Id::Panel => IDC_ARROW,
+            _ => IDC_HAND,
+        };
+        unsafe {
+            if let Ok(c) = LoadCursorW(None, cursor) {
+                SetCursor(Some(c));
+            }
+        }
     }
 
     fn drag_to(&mut self, x: f32, y: f32) {
@@ -419,17 +484,7 @@ impl App {
                 self.redraw();
             }
         }
-        let cursor = match id {
-            Id::Splitter => IDC_SIZEWE,
-            Id::Field(_) => IDC_IBEAM,
-            Id::Nothing | Id::Card | Id::Panel => IDC_ARROW,
-            _ => IDC_HAND,
-        };
-        unsafe {
-            if let Ok(c) = LoadCursorW(None, cursor) {
-                SetCursor(Some(c));
-            }
-        }
+        self.cursor();
     }
 
     fn wheel(&mut self, x: f32, y: f32, delta: f32, ctrl: bool) {
@@ -446,17 +501,24 @@ impl App {
         } else if ctrl {
             self.set_font(self.settings.font_size + notches.signum());
         } else if self.main_layout().sidebar.is_some_and(|r| r.contains(x, y)) {
-            self.list_target = (self.list_target - notches * self.s(ROW_H) * 3.0).clamp(0.0, self.list_max());
-            if !self.settings.anim.enabled {
-                self.list_scroll = self.list_target;
+            let delta = -notches * self.s(ROW_H) * 3.0;
+            if !self.wheel_native(motion::Pane::List, delta) {
+                self.list_target = (self.list_target + delta).clamp(0.0, self.list_max());
+                if !self.settings.anim.enabled {
+                    self.list_scroll = self.list_target;
+                }
+                self.redraw();
             }
-            self.redraw();
         } else {
-            self.scroll_by(-notches * self.row_h() * 3.0);
+            let delta = -notches * self.row_h() * 3.0;
+            if !self.wheel_native(motion::Pane::Page, delta) {
+                self.scroll_by(delta);
+            }
         }
     }
 
     fn key(&mut self, vk: u16, ctrl: bool, shift: bool) {
+        self.end_scroll();
         let v = VIRTUAL_KEY(vk);
         if ctrl && v == VK_F {
             if self.search_open {
@@ -602,6 +664,9 @@ impl App {
                     self.dirty_search = true;
                 }
             }
+            motion::TIMER_PRESS => self.end_press(),
+            motion::TIMER_NAV => self.end_nav(),
+            motion::TIMER_SCROLL => self.end_scroll(),
             TIMER_TOAST => {
                 kill(self.hwnd);
                 self.toast = None;
@@ -674,6 +739,24 @@ fn pick_folder(hwnd: HWND, initial: &Path) -> Option<PathBuf> {
     }
 }
 
+fn pick_image(hwnd: HWND) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_DONTADDTORECENT).ok()?;
+        let (name, spec) = (widez("图片"), widez("*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.gif;*.tif;*.tiff"));
+        dialog
+            .SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }])
+            .ok()?;
+        dialog.Show(Some(hwnd)).ok()?;
+        let p: PWSTR = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
 /// Runs outside the app borrow: these calls pump or send messages.
 fn act(hwnd: HWND, a: Action) {
     unsafe {
@@ -691,6 +774,11 @@ fn act(hwnd: HWND, a: Action) {
             Action::DragWindow => {
                 let _ = ReleaseCapture();
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+            }
+            Action::PickImage => {
+                if let Some(image) = pick_image(hwnd) {
+                    with(|a| a.import_background(&image));
+                }
             }
             Action::PickFolder => {
                 let Some(cur) = with(|a| a.folder.clone()) else { return };
@@ -767,7 +855,7 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             with(|a| {
                 a.scale = ((wp.0 & 0xffff) as f32 / 96.0).clamp(0.5, 4.0);
                 a.gfx.set_scale(a.scale);
-                a.layout_cache.clear();
+                a.layout_cache.get_mut().clear();
                 a.invalidate();
             });
             let r = &*(lp.0 as *const RECT);
@@ -817,18 +905,28 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             }
         }
         WM_LBUTTONUP => {
-            with(|a| {
-                if a.drag != Drag::None {
-                    a.drag = Drag::None;
-                    a.schedule_save();
-                    a.invalidate();
-                }
+            let (x, y) = xy(lp);
+            let action = with(|a| {
+                a.mouse = (x, y);
+                a.mouse_up()
             });
             let _ = ReleaseCapture();
+            if let Some(Some(a)) = action {
+                act(hwnd, a);
+            }
+        }
+        // Without this the class arrow is restored on every mouse move and
+        // fights with our hand cursor (visible flicker).
+        WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
+            if with(|a| a.cursor()).is_none() {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            return LRESULT(1);
         }
         WM_MBUTTONDOWN => {
             let (x, y) = xy(lp);
             with(|a| {
+                a.end_scroll();
                 if a.autoscroll.take().is_none() && a.main_layout().view.contains(x, y) {
                     a.autoscroll = Some(Autoscroll { x, y, cy: y, sticky: false, press: Instant::now(), moved: false });
                     SetCapture(hwnd);

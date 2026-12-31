@@ -9,7 +9,9 @@ use crate::theme::Theme;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::core::{w, Interface, Result, PCWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{GENERIC_READ, HWND};
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -69,6 +71,9 @@ pub struct Gfx {
     fonts: RefCell<HashMap<(Style, u32), IDWriteTextFormat>>,
     body: RefCell<Option<(u32, IDWriteTextFormat)>>,
     brushes: RefCell<HashMap<[u32; 4], ID2D1SolidColorBrush>>,
+    /// Shaped UI strings. Without this every frame repeats font fallback,
+    /// which reopens the font files.
+    layouts: RefCell<HashMap<(String, Style, u32, u32), IDWriteTextLayout>>,
     pub scale: f32,
 }
 
@@ -97,6 +102,7 @@ impl Gfx {
             fonts: Default::default(),
             body: Default::default(),
             brushes: Default::default(),
+            layouts: Default::default(),
             scale,
         })
     }
@@ -104,6 +110,7 @@ impl Gfx {
     pub fn set_scale(&mut self, s: f32) {
         self.scale = s;
         self.fonts.borrow_mut().clear();
+        self.layouts.borrow_mut().clear();
         *self.body.borrow_mut() = None;
     }
 
@@ -183,29 +190,210 @@ impl Gfx {
             unsafe { self.gpu.d2d.DrawRoundedRectangle(&rr, &b, 1.0, None) }
         }
     }
+    fn layout(&self, s: &str, style: Style, w: f32, h: f32) -> Option<IDWriteTextLayout> {
+        let key = (s.to_string(), style, w.to_bits(), h.to_bits());
+        if let Some(l) = self.layouts.borrow().get(&key) {
+            return Some(l.clone());
+        }
+        let f = self.format(style)?;
+        let l = unsafe { self.dwrite.CreateTextLayout(&wide(s), &f, w.max(0.0), h.max(0.0)).ok()? };
+        let mut map = self.layouts.borrow_mut();
+        if map.len() > 1500 {
+            map.clear();
+        }
+        map.insert(key, l.clone());
+        Some(l)
+    }
     pub fn text(&self, s: &str, r: Rect, style: Style, c: D2D1_COLOR_F) {
-        if let (Some(f), Some(b)) = (self.format(style), self.brush(c)) {
+        if let (Some(l), Some(b)) = (self.layout(s, style, r.w, r.h), self.brush(c)) {
             unsafe {
-                self.gpu.d2d.DrawText(
-                    &wide(s),
-                    &f,
-                    &d2r(r),
-                    &b,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                )
+                self.gpu.d2d.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &l, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP)
             }
         }
     }
     pub fn text_width(&self, s: &str, style: Style) -> f32 {
-        let Some(f) = self.format(style) else { return 0.0 };
-        unsafe {
-            let Ok(l) = self.dwrite.CreateTextLayout(&wide(s), &f, 100_000.0, 100.0) else { return 0.0 };
-            let mut m = DWRITE_TEXT_METRICS::default();
-            let _ = l.GetMetrics(&mut m);
-            m.widthIncludingTrailingWhitespace
+        let Some(l) = self.layout(s, style, 100_000.0, 100.0) else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let _ = unsafe { l.GetMetrics(&mut m) };
+        m.widthIncludingTrailingWhitespace
+    }
+    pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: D2D1_COLOR_F) {
+        if let Some(b) = self.brush(c) {
+            unsafe {
+                self.gpu.d2d.DrawLine(Vector2 { X: x0, Y: y0 }, Vector2 { X: x1, Y: y1 }, &b, width, None)
+            }
         }
     }
+
+    /// Decode an image with WIC, scaled down to at most 3840 px.
+    pub fn load_image(&self, path: &std::path::Path) -> Result<ID2D1Bitmap1> {
+        let name = widez(&path.display().to_string());
+        unsafe {
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let decoder = wic.CreateDecoderFromFilename(
+                PCWSTR(name.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )?;
+            let frame = decoder.GetFrame(0)?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h)?;
+            let k = (3840.0 / w.max(h).max(1) as f32).min(1.0);
+            let scaler = wic.CreateBitmapScaler()?;
+            scaler.Initialize(
+                &frame,
+                ((w as f32 * k) as u32).max(1),
+                ((h as f32 * k) as u32).max(1),
+                WICBitmapInterpolationModeFant,
+            )?;
+            let conv = wic.CreateFormatConverter()?;
+            conv.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            self.gpu.d2d.CreateBitmapFromWicBitmap(&conv, None)
+        }
+    }
+
+    /// Fill `layer` with `img`, cropped to cover it.
+    pub fn cover(&self, layer: &Layer, img: &ID2D1Bitmap1) {
+        let size = unsafe { img.GetSize() };
+        let (w, h) = (layer.w as f32, layer.h as f32);
+        let k = (w / size.width.max(1.0)).max(h / size.height.max(1.0));
+        let (dw, dh) = (size.width * k, size.height * k);
+        let dst = d2r(Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh));
+        self.over(layer, || unsafe {
+            self.gpu.d2d.DrawBitmap(img, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None)
+        });
+    }
+
+    /// A clipping parent visual, stacked above everything added so far.
+    pub fn container(&self) -> Option<IDCompositionVisual2> {
+        let comp = self.comp.as_ref()?;
+        unsafe {
+            let v = comp.device.CreateVisual().ok()?;
+            comp.root.AddVisual(&v, false, None).ok()?;
+            Some(v)
+        }
+    }
+
+    pub fn set_container(&self, v: &IDCompositionVisual2, r: Rect) {
+        unsafe {
+            let _ = v.SetOffsetX2(r.x);
+            let _ = v.SetOffsetY2(r.y);
+            let _ = v.SetClip2(&D2D_RECT_F { left: 0.0, top: 0.0, right: r.w, bottom: r.h });
+        }
+    }
+
+    fn device2(&self) -> Option<IDCompositionDevice2> {
+        self.comp.as_ref()?.device.cast().ok()
+    }
+
+    pub fn commit(&self) {
+        if let Some(d) = self.device2() {
+            let _ = unsafe { d.Commit() };
+        }
+    }
+
+    /// Spring curve from `from` to `to` as a compositor animation.
+    fn spring(&self, from: f32, to: f32, response: f32, damping: f32) -> Result<IDCompositionAnimation> {
+        let dev = self.device2().ok_or_else(windows::core::Error::empty)?;
+        const N: usize = 48;
+        let total = response * 2.0;
+        let h = total / N as f32;
+        let at = |i: usize| from + (to - from) * step_response(i as f32 * h, response, damping);
+        unsafe {
+            let anim = dev.CreateAnimation()?;
+            for i in 0..N {
+                anim.AddCubic((i as f32 * h) as f64, at(i), (at(i + 1) - at(i)) / h, 0.0, 0.0)?;
+            }
+            anim.End(total as f64, to)?;
+            Ok(anim)
+        }
+    }
+
+    /// Exponential ease-out of the Y offset (the wheel-scroll feel), with
+    /// exact slopes at every key so DWM interpolates smoothly at any Hz.
+    pub fn ease_y(&self, s: &Surface, from: f32, to: f32, speed: f32) {
+        let Some(dev) = self.device2() else { return };
+        const N: usize = 32;
+        let total = 7.0 / speed;
+        let h = total / N as f32;
+        let at = |i: usize| to + (from - to) * (-speed * i as f32 * h).exp();
+        let slope = |i: usize| -speed * (from - to) * (-speed * i as f32 * h).exp();
+        let run = || -> Result<()> {
+            unsafe {
+                let anim = dev.CreateAnimation()?;
+                for i in 0..N {
+                    let (p0, p1, m0, m1) = (at(i), at(i + 1), slope(i), slope(i + 1));
+                    let c2 = 3.0 * (p1 - p0) / (h * h) - (2.0 * m0 + m1) / h;
+                    let c3 = 2.0 * (p0 - p1) / (h * h * h) + (m0 + m1) / (h * h);
+                    anim.AddCubic((i as f32 * h) as f64, p0, m0, c2, c3)?;
+                }
+                anim.End(total as f64, to)?;
+                s.visual.SetOffsetY(&anim)
+            }
+        };
+        let _ = run();
+    }
+
+    /// Slide horizontally with a fade (folder push/pop). Call `commit` after.
+    pub fn slide(&self, s: &Surface, x: (f32, f32), opacity: (f32, f32), a: &Anim) {
+        let run = || -> Result<()> {
+            unsafe {
+                s.visual.SetOffsetX(&self.spring(x.0, x.1, a.duration, 0.95)?)?;
+                s.visual.SetOffsetY2(0.0)?;
+                s.visual.cast::<IDCompositionVisual3>()?.SetOpacity(&self.spring(opacity.0, opacity.1, a.duration, 1.0)?)
+            }
+        };
+        let _ = run();
+    }
+
+    /// Scale about the surface centre (button press / release).
+    pub fn scale_to(&self, s: &Surface, from: f32, to: f32, response: f32, damping: f32) {
+        let Some(dev) = self.device2() else { return };
+        let run = || -> Result<()> {
+            unsafe {
+                let t = dev.CreateScaleTransform()?;
+                t.SetCenterX2(s.w as f32 / 2.0)?;
+                t.SetCenterY2(s.h as f32 / 2.0)?;
+                t.SetScaleX(&self.spring(from, to, response, damping)?)?;
+                t.SetScaleY(&self.spring(from, to, response, damping)?)?;
+                s.visual.SetTransform(&t)?;
+                dev.Commit()
+            }
+        };
+        let _ = run();
+    }
+
+    /// Static position and opacity without committing (for atomic swaps).
+    pub fn set(&self, s: &Surface, x: f32, y: f32, opacity: f32) {
+        s.pos.set((x, y));
+        unsafe {
+            let _ = s.visual.SetOffsetX2(x);
+            let _ = s.visual.SetOffsetY2(y);
+            if let Ok(v3) = s.visual.cast::<IDCompositionVisual3>() {
+                let _ = v3.SetOpacity2(opacity);
+            }
+        }
+    }
+
+    pub fn set_opacity(&self, s: &Surface, opacity: f32) {
+        unsafe {
+            if let Ok(v3) = s.visual.cast::<IDCompositionVisual3>() {
+                let _ = v3.SetOpacity2(opacity);
+            }
+        }
+    }
+
+    pub fn surface_in(&self, parent: &IDCompositionVisual2) -> Option<Surface> {
+        let s = self.surface(2, 2)?;
+        let comp = self.comp.as_ref()?;
+        unsafe {
+            comp.root.RemoveVisual(&s.visual).ok()?;
+            parent.AddVisual(&s.visual, false, None).ok()?;
+        }
+        Some(s)
+    }
+
     pub fn clip(&self, r: Rect) {
         unsafe { self.gpu.d2d.PushAxisAlignedClip(&d2r(r), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) }
     }
