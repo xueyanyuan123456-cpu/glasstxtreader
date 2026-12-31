@@ -659,12 +659,12 @@ impl Gfx {
     }
 
     fn glass_params(&self, rect: Rect, radius: f32, g: &Glass, t: &Theme, floating: bool, frame: (f32, f32)) -> GlassParams {
-        // Floating panels sit over body text: more film and frost so
-        // their labels stay readable.
+        // Floating panels sit over body text: more film so their
+        // labels stay readable. Frost has no floor: floating and
+        // resting glass both follow the slider exactly (0 = the
+        // blurred layer does not participate at all).
         let opacity = if floating { (g.opacity + 0.30).min(0.92) } else { g.opacity };
-        // Floating glass follows the slider too, with a readability
-        // floor: frost 0.6 (default) still gives full frost, 0 -> 0.4.
-        let frost = if floating { (g.frost + 0.4).min(1.0) } else { g.frost };
+        let frost = g.frost;
         let tint = if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] };
         GlassParams {
             client: rect.array(),

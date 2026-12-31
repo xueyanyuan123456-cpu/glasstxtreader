@@ -128,10 +128,12 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
-    /// Sharp = 50% of source height, blurred = 270/720 of that.
-    pub fn new(gpu: &Gpu, src_w: u32, src_h: u32) -> Result<Self> {
-        let sh = (src_h / 2).max(2);
-        let qh = (sh * 270 / 720).max(2);
+    /// Native resolution by default (sharp and blurred both match
+    /// the source, so text behind glass stays sharp). Performance
+    /// mode samples both layers at 50% of source height.
+    pub fn new(gpu: &Gpu, src_w: u32, src_h: u32, performance: bool) -> Result<Self> {
+        let sh = if performance { (src_h / 2).max(2) } else { src_h.max(2) };
+        let qh = sh;
         let width = |h: u32| (src_w as u64 * h as u64 / src_h.max(1) as u64) as u32;
         Ok(Self {
             sharp: gpu.layer(width(sh), sh)?,
@@ -153,6 +155,9 @@ impl Backdrop {
         gpu.paint(&self.blurred, |dc| unsafe {
             let fx = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
             fx.SetInput(0, &self.scratch.bitmap, true);
+            // Sigma scales with the blurred layer height, so the
+            // visual blur radius is the same at native resolution
+            // and in performance mode (half height, half sigma).
             let sigma = blur.clamp(0.1, 30.0) * self.blurred.h as f32 / 270.0;
             fx.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
                 D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_ne_bytes())?;

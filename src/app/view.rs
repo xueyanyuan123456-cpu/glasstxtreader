@@ -257,6 +257,9 @@ impl App {
         y += bh + sp;
         slider(&mut body, &mut y, 13);
         section(&mut body, &mut y, "液态玻璃");
+        let perf = self.settings.performance_mode;
+        body.push(pill(Id::PerfToggle, Rect::new(pad, y, inner, bh), if perf { "性能模式：开（半分辨率采样）" } else { "性能模式：关（原生分辨率）" }, perf));
+        y += bh + sp;
         for i in 0..9 {
             slider(&mut body, &mut y, i);
         }

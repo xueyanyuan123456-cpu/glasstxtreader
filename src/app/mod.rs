@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 11;
+pub const BUILD: u32 = 12;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -70,6 +70,7 @@ pub enum Id {
     Slider(usize),
     AnimToggle,
     MorphToggle,
+    PerfToggle,
     Threads,
     ResetLook,
     PickBackground,
@@ -207,6 +208,8 @@ fn post(hwnd: usize, msg: u32) {
 }
 
 pub struct Layers {
+    /// Backdrop sampling mode these layers were built with.
+    pub performance: bool,
     pub wall: Layer,
     pub wall_back: Backdrop,
     pub chrome: Layer,

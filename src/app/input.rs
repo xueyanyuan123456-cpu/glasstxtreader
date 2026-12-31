@@ -381,6 +381,13 @@ impl App {
                 self.dirty_settings = true;
                 self.schedule_save();
             }
+            Id::PerfToggle => {
+                self.settings.performance_mode = !self.settings.performance_mode;
+                // render() sees the mode mismatch and rebuilds the
+                // backdrop layers at the new sampling resolution.
+                self.invalidate();
+                self.schedule_save();
+            }
             Id::MorphToggle => {
                 self.settings.anim.morph_menu = !self.settings.anim.morph_menu;
                 self.dirty_settings = true;

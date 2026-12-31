@@ -112,6 +112,9 @@ pub struct Settings {
     pub fav_y: f32,
     pub fav_pinned: bool,
     pub fav_hide_delay: f32,
+    /// Performance mode: backdrop sampled at 50% height instead of
+    /// native resolution (default off = native, sharpest glass).
+    pub performance_mode: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -197,6 +200,7 @@ impl Default for Settings {
             fav_y: -1.0,
             fav_pinned: true,
             fav_hide_delay: 1.2,
+            performance_mode: false,
         }
     }
 }

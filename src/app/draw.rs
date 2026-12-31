@@ -20,11 +20,12 @@ impl App {
         let (w, h) = (self.width as u32, self.height as u32);
         let g = &self.gfx.gpu;
         Ok(Layers {
+            performance: self.settings.performance_mode,
             wall: g.layer(w, h)?,
-            wall_back: Backdrop::new(g, w, h)?,
+            wall_back: Backdrop::new(g, w, h, self.settings.performance_mode)?,
             chrome: g.layer(w, h)?,
             scene: g.layer(w, h)?,
-            scene_back: Backdrop::new(g, w, h)?,
+            scene_back: Backdrop::new(g, w, h, self.settings.performance_mode)?,
         })
     }
 
@@ -72,7 +73,7 @@ impl App {
         if !self.dirty_main && !overlays && !self.dirty_chrome && !self.dirty_fav {
             return;
         }
-        let stale = self.layers.as_ref().is_none_or(|l| l.scene.w != self.width as u32 || l.scene.h != self.height as u32);
+        let stale = self.layers.as_ref().is_none_or(|l| l.scene.w != self.width as u32 || l.scene.h != self.height as u32 || l.performance != self.settings.performance_mode);
         if stale {
             self.layers = self.make_layers().ok();
             self.dirty_chrome = true;
@@ -544,7 +545,7 @@ impl App {
             client: r.array(),
             shape: [0.0, 0.0, r.w, r.h],
             frame_radius_unit: [self.width, self.height, radius, self.scale],
-            look: [if t.dark { 0.35 } else { 0.0 }, (g.frost + 0.4).min(1.0), g.refraction, g.dispersion],
+            look: [if t.dark { 0.35 } else { 0.0 }, g.frost, g.refraction, g.dispersion],
             tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
             extra: [g.vibrancy, g.rim, g.lens, g.edge_dim],
         };
@@ -601,7 +602,7 @@ impl App {
             client: region.array(),
             shape: shape.array(),
             frame_radius_unit: [self.width, self.height, d / 2.0, self.scale],
-            look: [if t.dark { 0.35 } else { 0.0 }, (g.frost + 0.4).min(1.0), g.refraction, g.dispersion],
+            look: [if t.dark { 0.35 } else { 0.0 }, g.frost, g.refraction, g.dispersion],
             tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
             extra: [g.vibrancy, g.rim, g.lens, g.edge_dim],
         };
@@ -679,7 +680,7 @@ impl App {
             client: region.array(),
             shape: shape.array(),
             frame_radius_unit: [self.width, self.height, r, self.scale],
-            look: [if t.dark { 0.35 } else { 0.0 }, (g.frost + 0.4).min(1.0), g.refraction, g.dispersion],
+            look: [if t.dark { 0.35 } else { 0.0 }, g.frost, g.refraction, g.dispersion],
             tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
             extra: [g.vibrancy, g.rim, g.lens, g.edge_dim],
         };
@@ -885,7 +886,7 @@ impl App {
             client: region.array(),
             shape: [0.0; 4],
             frame_radius_unit: [self.width, self.height, f.popup_radius, self.scale],
-            look: [if t.dark { 0.35 } else { 0.0 }, (g.frost + 0.4).min(1.0), g.refraction, g.dispersion],
+            look: [if t.dark { 0.35 } else { 0.0 }, g.frost, g.refraction, g.dispersion],
             tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
             extra: [g.vibrancy, g.rim, g.lens, g.edge_dim],
         };
