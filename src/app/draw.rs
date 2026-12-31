@@ -71,6 +71,7 @@ impl App {
         }
         let overlays = self.dirty_search || self.dirty_settings || self.dirty_fav_entry || self.dirty_fav_panel || self.dirty_menu;
         if !self.dirty_main && !overlays && !self.dirty_chrome && !self.dirty_fav {
+            self.sync_hover_glass();
             return;
         }
         let stale = self.layers.as_ref().is_none_or(|l| l.scene.w != self.width as u32 || l.scene.h != self.height as u32 || l.performance != self.settings.performance_mode);
@@ -129,6 +130,144 @@ impl App {
         if std::mem::take(&mut self.dirty_fav) {
             self.draw_fav();
         }
+        self.sync_hover_glass();
+    }
+
+    /// Glass hover block target (window px, radius), or None.
+    /// Covers sidebar rows, favorites rows/entry, search panel,
+    /// menus and toolbar/sidebar buttons. Settings panel is
+    /// excluded by design (flat hover stays there).
+    fn hover_glass_target(&self) -> Option<(Rect, f32)> {
+        if self.drag != super::Drag::None || self.press.is_some() || self.nscroll.is_some()
+            || self.menu.as_ref().is_some_and(|m| !m.motion.settled())
+            || self.fav_panel.as_ref().is_some_and(|p| !p.motion.settled())
+        {
+            return None;
+        }
+        let m = self.main_layout();
+        match self.hover {
+            Id::FileRow(i) => {
+                if self.fav_open || m.sidebar.is_none() {
+                    return None;
+                }
+                let r = Rect::new(m.list.x, m.list.y + i as f32 * self.s(ROW_H) - self.list_scroll + self.s(2.0),
+                    m.list.w - self.s(8.0), self.s(ROW_H) - self.s(4.0));
+                (r.y + r.h > m.list.y && r.y < m.list.y + m.list.h).then_some((r, self.s(12.0)))
+            }
+            Id::FavRow(i) => {
+                if !self.fav_open {
+                    return None;
+                }
+                let r = self.fav_row_rect(i);
+                let list = self.fav_list_rect();
+                (r.y + r.h > list.y && r.y < list.y + list.h).then_some((r, self.s(12.0)))
+            }
+            Id::FavEntry => {
+                let r = self.fav_entry_rect()?;
+                Some((r, self.s(self.settings.glass.radius.min(20.0))))
+            }
+            Id::MenuItem(i) => {
+                let menu = self.menu.as_ref()?;
+                let r = Rect::new(menu.rect.x + self.s(8.0),
+                    menu.rect.y + self.s(8.0) + i as f32 * self.s(32.0),
+                    menu.rect.w - self.s(16.0), self.s(30.0));
+                Some((r, self.s(9.0)))
+            }
+            id => {
+                // Search panel widgets (settings excluded).
+                if self.search_open {
+                    let p = self.search_panel();
+                    if let Some(w) = p.widgets.iter().find(|w| w.id == id && w.id != Id::Nothing) {
+                        let r = Rect::new(p.rect.x + w.r.x, p.rect.y + w.r.y, w.r.w, w.r.h);
+                        return Some((r, (r.h / 2.0).min(self.s(16.0))));
+                    }
+                }
+                if self.settings_open && self.settings_panel().rect.contains(self.mouse.0, self.mouse.1) {
+                    return None;
+                }
+                let w = m.widgets.iter().find(|w| w.id == id && w.id != Id::Nothing)?;
+                Some((w.r, (w.r.h / 2.0).min(self.s(16.0))))
+            }
+        }
+    }
+
+    /// Player menu hover glass (build-new 107/108): one true
+    /// glass block, same shader/params as the panels, sliding
+    /// between rows in 0.16s ease-out and fading at the edges.
+    /// DComp keyframes only; the main scene is never repainted
+    /// for hover. Content redraws only on size/theme/glass change.
+    pub fn sync_hover_glass(&mut self) {
+        let target = self.hover_glass_target();
+        let (to, radius) = match target {
+            Some((r, rad)) => (Some(r), rad),
+            None => (None, 0.0),
+        };
+        if to == self.hover_to {
+            return;
+        }
+        let from = self.hover_to;
+        self.hover_to = to;
+        let Some(mut surf) = self.hover_surface.take() else { return };
+        let s = &mut surf;
+        let a = self.settings.anim;
+        match to {
+            None => {
+                if a.enabled {
+                    self.gfx.keys_opacity(s, &[(0.0, 1.0), (0.16, 0.0)]);
+                    self.gfx.commit();
+                } else {
+                    self.gfx.set_opacity(s, 0.0);
+                    self.gfx.commit();
+                }
+            }
+            Some(r) => {
+                let g = self.settings.glass;
+                let key = (r.w as u32, r.h as u32, self.theme().ink,
+                    g.opacity.to_bits() ^ g.frost.to_bits().rotate_left(7) ^ radius.to_bits().rotate_left(13));
+                if key != self.hover_key && self.layers.is_some() {
+                    self.hover_key = key;
+                    if let Some(l) = &self.layers {
+                        if let Ok(layer) = self.gfx.gpu.layer(r.w as u32, r.h as u32) {
+                            self.gfx.glass(&layer, &l.scene_back, r, radius / self.scale, &g, self.theme(), true, (self.width, self.height));
+                            let t = self.theme();
+                            self.gfx.over(&layer, || {
+                                // Player hl_fill/hl_stroke defaults.
+                                self.gfx.fill(Rect::new(0.0, 0.0, r.w, r.h), radius, rgb(0xFFFFFF, 0.02));
+                                self.gfx.stroke(Rect::new(0.6, 0.6, r.w - 1.2, r.h - 1.2),
+                                    (radius - 0.6).max(0.0),
+                                    rgb(0xFFFFFF, if t.dark { 0.55 } else { 0.85 }));
+                            });
+                            self.device_lost |= !self.gfx.present(s, &layer);
+                        }
+                    }
+                }
+                if !a.enabled {
+                    self.gfx.place(s, r.x, r.y, 1.0);
+                    self.hover_surface = Some(surf);
+                    return;
+                }
+                match from {
+                    Some(f) => {
+                        self.gfx.set(s, f.x, f.y, 1.0);
+                        self.gfx.keys_offset_x(s, &[(0.0, f.x), (0.16, r.x)]);
+                        self.gfx.keys_offset_y(s, &[(0.0, f.y), (0.16, r.y)]);
+                        self.gfx.keys_scale_xy(s, 0.0, 0.0,
+                            &[(0.0, f.w / r.w), (0.16, 1.0)],
+                            &[(0.0, f.h / r.h), (0.16, 1.0)]);
+                        self.gfx.keys_opacity(s, &[(0.0, 1.0), (0.16, 1.0)]);
+                    }
+                    None => {
+                        self.gfx.set(s, r.x, r.y, 0.0);
+                        self.gfx.keys_offset_x(s, &[(0.0, r.x), (0.16, r.x)]);
+                        self.gfx.keys_offset_y(s, &[(0.0, r.y), (0.16, r.y)]);
+                        self.gfx.keys_scale_xy(s, 0.0, 0.0, &[(0.0, 1.0), (0.16, 1.0)], &[(0.0, 1.0), (0.16, 1.0)]);
+                        self.gfx.keys_opacity(s, &[(0.0, 0.0), (0.16, 1.0)]);
+                    }
+                }
+                self.gfx.commit();
+            }
+        }
+        self.hover_surface = Some(surf);
     }
 
     fn draw_scene(&self, l: &Layers) {
@@ -142,7 +281,7 @@ impl App {
         self.draw_document(m.view);
         self.draw_status(m.card);
         for w in m.widgets.iter().filter(|w| !self.hidden(w.id)) {
-            self.draw_widget(w);
+            self.draw_widget(w, false);
         }
         if m.sidebar.is_some() && self.nav.is_none() {
             self.draw_list(m.list);
@@ -294,8 +433,6 @@ impl App {
             if current {
                 gfx.fill(r, radius, rgb(t.accent, 0.22));
                 gfx.stroke(r, radius, rgb(t.accent, 0.55));
-            } else if self.hover == Id::FileRow(i) {
-                gfx.fill(r, radius, rgb(t.ink, 0.09));
             } else if e.is_dir {
                 gfx.fill(r, radius, rgb(t.ink, 0.045));
             }
@@ -325,11 +462,13 @@ impl App {
         }
     }
 
-    pub fn draw_widget(&self, w: &Widget) {
+    /// `flat_hover`: settings panel keeps its flat hover fill;
+    /// everywhere else the glass hover block owns hover (build 13).
+    pub fn draw_widget(&self, w: &Widget, flat_hover: bool) {
         let gfx = &self.gfx;
         let t = self.theme();
         let r = w.r;
-        let hover = w.id != Id::Nothing && self.hover == w.id;
+        let hover = flat_hover && w.id != Id::Nothing && self.hover == w.id;
         match &w.kind {
             Kind::Pill(label, active) => {
                 let radius = r.h.min(self.s(36.0)) / 2.0;
@@ -423,12 +562,12 @@ impl App {
         self.gfx.over(&layer, || {
             let top = p.body.y;
             for w in p.widgets.iter().filter(|w| w.r.y + w.r.h <= top) {
-                self.draw_widget(w);
+                self.draw_widget(w, self.settings_open);
             }
             if !scrolling {
                 self.gfx.clip(p.body);
                 for w in p.widgets.iter().filter(|w| w.r.y + w.r.h > top) {
-                    self.draw_widget(w);
+                    self.draw_widget(w, self.settings_open);
                 }
                 self.gfx.unclip();
             }
@@ -476,7 +615,7 @@ impl App {
         let l = self.layers.as_ref()?;
         let card = self.main_layout().card;
         let w = (self.gfx.text_width(text, Style::Center) + self.s(48.0)).min(card.w - self.s(24.0));
-        let r = Rect::new(card.x + (card.w - w) / 2.0, card.y + card.h / 2.0 - self.s(24.0), w, self.s(48.0));
+        let r = Rect::new(card.x + (card.w - w) / 2.0, card.y + self.s(14.0), w, self.s(48.0));
         let layer = self.gfx.gpu.layer(r.w as u32, r.h as u32).ok()?;
         let g = self.settings.glass;
         self.gfx.glass(&layer, &l.scene_back, r, 16.0, &g, self.theme(), true, (self.width, self.height));
@@ -484,16 +623,46 @@ impl App {
         Some((layer, r))
     }
 
-    /// Filename flash on folder-search file switches: never takes input,
-    /// and its whole lifetime is one compositor animation.
+    /// Filename capsule on file switches, player-style: glass
+    /// pill slides down from the card top on a spring, holds,
+    /// then slides back up fading out. One compositor animation;
+    /// a rapid re-switch retargets from the current position and
+    /// alpha instead of restarting (no flash). Never takes input
+    /// and never moves the file list (no centering).
     pub fn draw_toast(&mut self) {
         let Some(text) = self.toast.clone() else { return };
         let Some((layer, r)) = self.toast_layer(&text) else { return };
+        let a = self.settings.anim;
+        let rise = self.s(20.0);
+        // Current offset/alpha of a running toast, if any.
+        let (cur_y, cur_a) = match self.toast_anim {
+            Some((start, from_y, rest_y)) => {
+                let t = start.elapsed().as_secs_f32();
+                let y = super::motion::eval_keys(
+                    &[(0.0, from_y), (0.30, rest_y), (0.92, rest_y), (1.18, rest_y - rise)], t);
+                let al = super::motion::eval_keys(
+                    &[(0.0, 0.0), (0.16, 1.0), (0.92, 1.0), (1.18, 0.0)], t);
+                (y, al)
+            }
+            None => (r.y - rise, 0.0),
+        };
         if let Some(s) = &mut self.toast_surface {
             self.device_lost |= !self.gfx.present(s, &layer);
-            self.gfx.place(s, r.x, r.y, 0.0);
-            self.gfx.fade(s, &[(0.0, 0.0), (0.06, 1.0), (0.45, 1.0), (0.6, 0.0)]);
+            if !a.enabled {
+                self.gfx.place(s, r.x, r.y, 1.0);
+                self.gfx.fade(s, &[(0.0, 1.0), (0.9, 1.0), (1.05, 0.0)]);
+            } else {
+                self.gfx.set(s, r.x, cur_y, cur_a);
+                self.gfx.keys_offset_y(s, &[
+                    (0.0, cur_y), (0.30, r.y), (0.92, r.y), (1.18, r.y - rise),
+                ]);
+                self.gfx.keys_opacity(s, &[
+                    (0.0, cur_a), (0.16, 1.0), (0.92, 1.0), (1.18, 0.0),
+                ]);
+                self.gfx.commit();
+            }
         }
+        self.toast_anim = Some((std::time::Instant::now(), cur_y, r.y));
     }
 
 
@@ -517,7 +686,7 @@ impl App {
                         Kind::Swatch(i) => Kind::Swatch(*i),
                     },
                 };
-                self.draw_widget(&local);
+                self.draw_widget(&local, settings);
             }
             self.gfx.unclip();
         });
@@ -551,9 +720,6 @@ impl App {
         };
         let _ = self.gfx.fx.draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Rest);
         self.gfx.over(&layer, || {
-            if self.hover == Id::FavEntry {
-                self.gfx.fill(Rect::new(0.0, 0.0, r.w, r.h), radius, rgb(0xFFFFFF, 0.10));
-            }
             self.gfx.star(self.s(22.0), r.h / 2.0, self.s(8.0), rgb(0xF5B301, 1.0), true, self.s(1.4));
             self.gfx.text(
                 &format!("收藏夹 · {} 个", self.favorites.count()),
@@ -611,7 +777,7 @@ impl App {
             if self.fav_hover {
                 self.gfx.fill(shape, d / 2.0, rgb(0xFFFFFF, 0.10));
             }
-            if self.settings.fav_pinned {
+            if self.settings.fav_pinned && self.settings.fav_pin_dot {
                 let pr = self.s(3.5);
                 self.gfx.fill(Rect::new(c + d * 0.30, c - d * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
             }
@@ -662,7 +828,7 @@ impl App {
         let layer = self.cached_layer(5, region.w, region.h)?;
         if r <= 1.0 {
             self.gfx.paint(&layer, || {
-                if self.settings.fav_pinned {
+                if self.settings.fav_pinned && self.settings.fav_pin_dot {
                     let t = self.theme();
                     let pr = self.s(3.5);
                     let c = side / 2.0;
@@ -689,7 +855,7 @@ impl App {
             if self.fav_hover {
                 self.gfx.fill(shape, r, rgb(0xFFFFFF, 0.10));
             }
-            if self.settings.fav_pinned {
+            if self.settings.fav_pinned && self.settings.fav_pin_dot {
                 let pr = self.s(3.5);
                 self.gfx.fill(Rect::new(c + btn.w * 0.30, c - btn.w * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
             }
@@ -763,19 +929,41 @@ impl App {
         }
     }
 
+    /// Favorites page rect when grown from the button: anchored
+    /// at the button corner, clamped inside the window.
+    pub fn fav_button_target(&self) -> Rect {
+        let btn = self.fav_rect();
+        let m = self.s(12.0);
+        let w = self.s(380.0).min((self.width - m * 2.0).max(self.s(200.0)));
+        let h = self.s(540.0).min((self.height - m * 2.0).max(self.s(240.0)));
+        let x = (btn.x + btn.w - w).clamp(m, (self.width - w - m).max(m));
+        let y = (btn.y + btn.h - h).clamp(m, (self.height - h - m).max(m));
+        Rect::new(x.round(), y.round(), w.round(), h.round())
+    }
+
     pub fn paint_fav_icon(&self) {
         // Content only, no baked background: the morph shader supplies
         // the same glass as the resting entry, so the last closing
         // frame and the static entry are the same material.
         let Some(panel) = &self.fav_panel else { return };
         let e = panel.pivot;
+        if panel.from_button {
+            // The button itself: gold star (fav state), no text.
+            let on = self.fav_is_current();
+            self.gfx.paint(&panel.icon, || {
+                let t = self.theme();
+                let c = e.w / 2.0;
+                if on {
+                    self.gfx.star(c, c, e.w * (11.5 / 46.0), rgb(0xF5B301, 1.0), true, self.s(1.6));
+                } else {
+                    self.gfx.star(c, c, e.w * (11.5 / 46.0), rgb(t.ink, 0.85), false, self.s(1.8));
+                }
+            });
+            return;
+        }
         self.gfx.paint(&panel.icon, || {
             let t = self.theme();
             let r = Rect::new(0.0, 0.0, e.w, e.h);
-            if self.hover == Id::FavEntry {
-                let radius = self.s(self.settings.glass.radius.min(20.0));
-                self.gfx.fill(r, radius, rgb(0xFFFFFF, 0.10));
-            }
             self.gfx.star(self.s(22.0), r.h / 2.0, self.s(8.0), rgb(0xF5B301, 1.0), true, self.s(1.4));
             self.gfx.text(
                 &format!("收藏夹 · {} 个", self.favorites.count()),
@@ -815,8 +1003,6 @@ impl App {
                 if current {
                     self.gfx.fill(local, self.s(12.0), rgb(t.accent, 0.22));
                     self.gfx.stroke(local, self.s(12.0), rgb(t.accent, 0.55));
-                } else if self.hover == Id::FavRow(i) {
-                    self.gfx.fill(local, self.s(12.0), rgb(t.ink, 0.09));
                 }
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
                 self.gfx.star(local.x + self.s(16.0), local.y + local.h / 2.0, self.s(7.0), rgb(0xF5B301, 1.0), true, self.s(1.2));
@@ -827,7 +1013,7 @@ impl App {
             self.gfx.unclip();
             // Entry stays fixed at the bottom while favorites are
             // open; omitted while closing so it never doubles.
-            if self.fav_open {
+            if self.fav_open && !panel.from_button {
                 if let Some(e) = self.fav_entry_rect() {
                 let local = Rect::new(e.x - panel.target.x, e.y - panel.target.y, e.w, e.h);
                 let radius = self.s(self.settings.glass.radius).min(local.h / 2.0);
@@ -841,10 +1027,15 @@ impl App {
     }
 
     pub fn fav_list_rect(&self) -> Rect {
-        let sb = self.main_layout().sidebar.unwrap_or_default();
+        let (sb, from_button) = match &self.fav_panel {
+            Some(p) => (p.target, p.from_button),
+            None => (self.main_layout().sidebar.unwrap_or_default(), false),
+        };
         let pad = self.s(10.0);
         let top = sb.y + pad + self.s(52.0);
-        let bottom = sb.y + sb.h - pad - self.s(48.0);
+        // Sidebar page reserves the fixed entry at the bottom;
+        // the button page uses the full height.
+        let bottom = sb.y + sb.h - pad - if from_button { 0.0 } else { self.s(48.0) };
         Rect::new(sb.x + pad, top, sb.w - pad * 2.0, (bottom - top).max(1.0))
     }
 
@@ -908,7 +1099,8 @@ impl App {
 
     pub fn fav_panel_layer(&self) -> Option<crate::glass::renderer::Layer> {
         let p = self.fav_panel.as_ref()?;
-        self.morph_layer(p.region, p.target, p.pivot, &p.motion, &p.content, &p.icon, 4, Some(self.s(self.settings.glass.radius.min(20.0))))
+        let src_r = if p.from_button { p.pivot.w / 2.0 } else { self.s(self.settings.glass.radius.min(20.0)) };
+        self.morph_layer(p.region, p.target, p.pivot, &p.motion, &p.content, &p.icon, 4, Some(src_r))
     }
 
     pub fn present_fav_panel(&mut self) {
@@ -926,10 +1118,16 @@ impl App {
         if self.fav_panel.is_none() {
             return;
         }
-        let (Some(sb), Some(entry)) = (self.main_layout().sidebar, self.fav_entry_rect()) else {
-            self.fav_open = false;
-            self.drop_fav_panel();
-            return;
+        let from_button = self.fav_panel.as_ref().is_some_and(|p| p.from_button);
+        let (sb, entry) = if from_button {
+            (self.fav_button_target(), self.fav_rect())
+        } else {
+            let (Some(sb), Some(entry)) = (self.main_layout().sidebar, self.fav_entry_rect()) else {
+                self.fav_open = false;
+                self.drop_fav_panel();
+                return;
+            };
+            (sb, entry)
         };
         let stale = self.fav_panel.as_ref().is_some_and(|p| {
             p.target != sb || p.pivot != entry || p.content.w != sb.w as u32 || p.content.h != sb.h as u32
@@ -952,7 +1150,15 @@ impl App {
                 return;
             };
             let m = self.s(24.0);
-            let region = Rect::new((sb.x - m).max(0.0), (sb.y - m).max(0.0), sb.w + m * 2.0, sb.h + m * 2.0);
+            let region = if from_button {
+                let x0 = (sb.x.min(entry.x) - m).max(0.0).floor();
+                let y0 = (sb.y.min(entry.y) - m).max(0.0).floor();
+                let x1 = ((sb.x + sb.w).max(entry.x + entry.w) + m).min(self.width).ceil();
+                let y1 = ((sb.y + sb.h).max(entry.y + entry.h) + m).min(self.height).ceil();
+                Rect::new(x0, y0, x1 - x0, y1 - y0)
+            } else {
+                Rect::new((sb.x - m).max(0.0), (sb.y - m).max(0.0), sb.w + m * 2.0, sb.h + m * 2.0)
+            };
             if let Some(p) = &mut self.fav_panel {
                 if !p.motion.settled() {
                     p.motion.finish();
@@ -1021,7 +1227,7 @@ impl App {
         let local = Widget { id: Id::Nothing, r: Rect::new(0.0, 0.0, a.w, a.h), kind: w.kind };
         self.gfx.paint(&menu.icon, || {
             self.gfx.image(&l.chrome, -a.x, -a.y);
-            self.draw_widget(&local);
+            self.draw_widget(&local, false);
         });
     }
 
@@ -1032,9 +1238,6 @@ impl App {
         self.gfx.paint(&menu.content, || {
             for (i, (name, on)) in items.iter().enumerate() {
                 let r = Rect::new(self.s(8.0), self.s(8.0) + i as f32 * self.s(32.0), menu.rect.w - self.s(16.0), self.s(30.0));
-                if self.hover == Id::MenuItem(i) {
-                    self.gfx.fill(r, self.s(9.0), rgb(t.accent, 0.22));
-                }
                 if *on {
                     self.draw_icon("✓", Rect::new(r.x + self.s(8.0), r.y, self.s(20.0), r.h), rgb(t.accent, 1.0));
                 }

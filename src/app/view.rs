@@ -284,6 +284,9 @@ impl App {
         y += bh + sp;
         section(&mut body, &mut y, "收藏按钮");
         slider(&mut body, &mut y, 14);
+        let dot = self.settings.fav_pin_dot;
+        body.push(pill(Id::PinDotToggle, Rect::new(pad, y, inner, bh), if dot { "固定蓝点：开" } else { "固定蓝点：关" }, dot));
+        y += bh + sp;
         body.push(pill(Id::ResetLook, Rect::new(pad, y, inner, bh), "恢复玻璃与动画默认值", false));
         y += bh;
         let content = y + pad;

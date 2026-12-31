@@ -56,7 +56,7 @@ impl App {
         self.dirty_fav_panel = false;
         self.dirty_menu = false;
         self.layers = None;
-        for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface, &mut self.fav_surface, &mut self.fav_panel_surface, &mut self.fav_entry_surface, &mut self.thumb_surface] {
+        for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface, &mut self.fav_surface, &mut self.fav_panel_surface, &mut self.fav_entry_surface, &mut self.thumb_surface, &mut self.hover_surface] {
             *s = None;
         }
         self.fav_box = None;
@@ -123,6 +123,9 @@ impl App {
         self.thumb_surface = self.gfx.surface(2, 2);
         self.menu_surface = self.gfx.surface(2, 2);
         self.toast_surface = self.gfx.surface(2, 2);
+        self.hover_surface = self.gfx.surface(2, 2);
+        self.hover_to = None;
+        self.hover_key = (0, 0, 0, 0);
         self.dirty_fav = true;
         self.dirty_fav_entry = true;
         self.fav_sync();
@@ -209,9 +212,12 @@ impl App {
             return Id::FavButton;
         }
         if self.fav_open {
-            if let Some(e) = self.fav_entry_rect() {
-                if e.contains(x, y) {
-                    return Id::FavEntry;
+            let from_button = self.fav_panel.as_ref().is_some_and(|p| p.from_button);
+            if !from_button {
+                if let Some(e) = self.fav_entry_rect() {
+                    if e.contains(x, y) {
+                        return Id::FavEntry;
+                    }
                 }
             }
             let list = self.fav_list_rect();
@@ -219,7 +225,8 @@ impl App {
                 let i = ((y - list.y + self.fav_scroll) / self.s(ROW_H)).floor();
                 return if i >= 0.0 && (i as usize) < self.favorites.count() { Id::FavRow(i as usize) } else { Id::Panel };
             }
-            if self.main_layout().sidebar.is_some_and(|sb| sb.contains(x, y)) {
+            let target = self.fav_panel.as_ref().map(|p| p.target);
+            if target.is_some_and(|t| t.contains(x, y)) {
                 return Id::Panel;
             }
         } else if self.fav_entry > 0.5 {
@@ -381,6 +388,12 @@ impl App {
                 self.dirty_settings = true;
                 self.schedule_save();
             }
+            Id::PinDotToggle => {
+                self.settings.fav_pin_dot = !self.settings.fav_pin_dot;
+                self.dirty_settings = true;
+                self.dirty_fav = true;
+                self.schedule_save();
+            }
             Id::PerfToggle => {
                 self.settings.performance_mode = !self.settings.performance_mode;
                 // render() sees the mode mismatch and rebuilds the
@@ -452,6 +465,14 @@ impl App {
                 self.menu_pick(kind, i);
                 self.dirty_menu = self.menu.is_some();
             }
+            return None;
+        }
+        if self.fav_open
+            && self.fav_panel.as_ref().is_some_and(|p| p.from_button)
+            && id != Id::FavButton
+            && !self.fav_panel.as_ref().is_some_and(|p| p.target.contains(x, y))
+        {
+            self.close_favorites();
             return None;
         }
         if id == Id::FavButton {
@@ -709,7 +730,7 @@ impl App {
                 self.search_scroll = (self.search_scroll - step).clamp(0.0, p.max_scroll);
                 self.dirty_search = true;
             }
-        } else if self.fav_open && self.main_layout().sidebar.is_some_and(|sb| sb.contains(x, y)) {
+        } else if self.fav_open && self.fav_panel.as_ref().is_some_and(|p| p.target.contains(x, y)) {
             self.fav_scroll = (self.fav_scroll - step).clamp(0.0, self.fav_max_scroll());
             self.dirty_fav_panel = self.fav_panel.is_some();
         } else if ctrl {
@@ -1123,6 +1144,21 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_RBUTTONDOWN => {
             let (x, y) = xy(lp);
             with(|a| {
+                // Right-click the favorite button: neck-morph
+                // favorites page out of the button; again (or
+                // outside) closes it back into the button.
+                if a.fav_visible && a.fav_rect().contains(x, y) {
+                    if a.fav_open && a.fav_panel.as_ref().is_some_and(|p| p.from_button) {
+                        a.close_favorites();
+                    } else if !a.fav_open {
+                        a.open_favorites_button();
+                    }
+                    return;
+                }
+                if a.fav_open && a.fav_panel.as_ref().is_some_and(|p| p.from_button && !p.target.contains(x, y)) {
+                    a.close_favorites();
+                    return;
+                }
                 let m = a.main_layout();
                 let on_panel = (a.search_open && a.search_panel().rect.contains(x, y))
                     || (a.settings_open && a.settings_panel().rect.contains(x, y));

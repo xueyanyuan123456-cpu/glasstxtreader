@@ -316,7 +316,21 @@ impl Gfx {
         unsafe {
             let _ = v.SetOffsetX2(r.x);
             let _ = v.SetOffsetY2(r.y);
-            let _ = v.SetClip2(&D2D_RECT_F { left: 0.0, top: 0.0, right: r.w, bottom: r.h });
+            // Rectangle clip object (player create_panel_clipped):
+            // the square SetClip2 rect did not clip the tall
+            // native-scroll child, so settings/search body content
+            // leaked above the panel top while scrolling.
+            let clipped = self.device2().and_then(|dev| {
+                let clip = dev.CreateRectangleClip().ok()?;
+                let _ = clip.SetLeft2(0.0);
+                let _ = clip.SetTop2(0.0);
+                let _ = clip.SetRight2(r.w);
+                let _ = clip.SetBottom2(r.h);
+                v.SetClip(&clip).ok()
+            });
+            if clipped.is_none() {
+                let _ = v.SetClip2(&D2D_RECT_F { left: 0.0, top: 0.0, right: r.w, bottom: r.h });
+            }
         }
     }
 

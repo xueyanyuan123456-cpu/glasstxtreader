@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 12;
+pub const BUILD: u32 = 13;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -71,6 +71,7 @@ pub enum Id {
     AnimToggle,
     MorphToggle,
     PerfToggle,
+    PinDotToggle,
     Threads,
     ResetLook,
     PickBackground,
@@ -232,6 +233,10 @@ pub struct App {
     pub settings_surface: Option<Surface>,
     pub menu_surface: Option<Surface>,
     pub toast_surface: Option<Surface>,
+    /// Liquid-glass hover block (player menu hover), one layer.
+    pub hover_surface: Option<Surface>,
+    pub hover_to: Option<crate::glass::spring::Rect>,
+    pub hover_key: (u32, u32, u32, u32),
     pub fav_surface: Option<Surface>,
     /// Parent visual of the favorite button + its three star layers;
     /// show/hide animates this, star/pin animates the children.
@@ -321,6 +326,8 @@ pub struct App {
     pub settings_scroll: f32,
     pub menu: Option<Menu>,
     pub toast: Option<String>,
+    /// Running toast slide (start, from_y, rest_y) for retargets.
+    pub toast_anim: Option<(std::time::Instant, f32, f32)>,
     // favorites
     pub favorites: crate::favorites::FavoritesStore,
     /// Intended visibility; DComp runs the show/hide animation.
@@ -395,6 +402,9 @@ impl App {
             settings_surface: None,
             menu_surface: None,
             toast_surface: None,
+            hover_surface: None,
+            hover_to: None,
+            hover_key: (0, 0, 0, 0),
             fav_surface: None,
             fav_box: None,
             fav_star_surfaces: [None, None, None],
@@ -470,6 +480,7 @@ impl App {
             settings_scroll: 0.0,
             menu: None,
             toast: None,
+            toast_anim: None,
             favorites,
             fav_visible: true,
             fav_anim_until: None,
@@ -815,7 +826,7 @@ impl App {
     pub fn show_toast(&mut self, text: String) {
         self.toast = Some(text);
         self.draw_toast();
-        self.timer(TIMER_TOAST, 650);
+        self.timer(TIMER_TOAST, 1250);
     }
 
     // ------------------------------------------------------ search

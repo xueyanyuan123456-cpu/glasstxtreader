@@ -111,6 +111,8 @@ pub struct Settings {
     pub fav_x: f32,
     pub fav_y: f32,
     pub fav_pinned: bool,
+    /// Blue pin dot on the favorite button (default on).
+    pub fav_pin_dot: bool,
     pub fav_hide_delay: f32,
     /// Performance mode: backdrop sampled at 50% height instead of
     /// native resolution (default off = native, sharpest glass).
@@ -199,6 +201,7 @@ impl Default for Settings {
             fav_x: -1.0,
             fav_y: -1.0,
             fav_pinned: true,
+            fav_pin_dot: true,
             fav_hide_delay: 1.2,
             performance_mode: false,
         }

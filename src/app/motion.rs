@@ -132,6 +132,9 @@ pub fn spring_keys(from: f32, to: f32, delay: f32, response: f32, damping: f32, 
 
 /// Favorites list morphing out of the sidebar-bottom entry (neck).
 pub struct FavPanel {
+    /// True: morphed out of the favorite button (right-click);
+    /// false: out of the sidebar-bottom entry.
+    pub from_button: bool,
     pub motion: crate::glass::spring::Motion,
     pub region: Rect,
     pub target: Rect,
@@ -221,7 +224,7 @@ impl App {
         let out = Rect::new(w.r.x - m, w.r.y - m, w.r.w + m * 2.0, w.r.h + m * 2.0);
         let layer = self.gfx.gpu.layer(out.w as u32, out.h as u32).ok()?;
         let local = super::view::Widget { id: w.id, r: Rect::new(m, m, w.r.w, w.r.h), kind: w.kind };
-        self.gfx.paint(&layer, || self.draw_widget(&local));
+        self.gfx.paint(&layer, || self.draw_widget(&local, false));
         Some((layer, out))
     }
 
@@ -461,6 +464,10 @@ impl App {
                 && to >= s.layer_top && to + view.h <= s.layer_top + s.layer_h
                 && from >= s.layer_top && from + view.h <= s.layer_top + s.layer_h
         });
+        // Clip/offset re-asserted every notch, reuse included:
+        // a stale container must never let body content paint
+        // outside the pane (settings theme cards over the title).
+        self.gfx.set_container(&boxv, view);
         let first = self.nscroll.is_none();
         let (front, layer_top, layer_h) = if reuse {
             let s = self.nscroll.as_ref().unwrap();
@@ -712,6 +719,7 @@ impl App {
         // starts the hide delay at once. The show-animation lock no
         // longer blocks hiding: hide interrupts show.
         self.settings.fav_pinned
+            || self.fav_open
             || self.fav_hover
             || (!self.fav_visible && self.fav_wake && !self.fav_wake_spent)
             || matches!(self.drag, super::Drag::FavButton(..))
@@ -859,7 +867,7 @@ impl App {
     pub fn fav_entry_target(&self) -> f32 {
         // Open or closing: entry stays fully formed so the morph's
         // last frame lands pixel-aligned on the static entry.
-        if self.fav_open || self.fav_panel.is_some() {
+        if self.fav_panel.as_ref().is_some_and(|p| !p.from_button) {
             return 1.0;
         }
         let (x, y) = self.mouse;
@@ -1077,7 +1085,47 @@ impl App {
         }
         self.fav_open = true;
         self.dirty_fav_entry = true;
-        self.fav_panel = Some(FavPanel { motion, region, target: sb, pivot: entry, content, icon });
+        self.fav_panel = Some(FavPanel { from_button: false, motion, region, target: sb, pivot: entry, content, icon });
+        self.paint_fav_icon();
+        self.paint_fav_content();
+        self.present_fav_panel();
+        if let Some(s) = &self.fav_panel_surface {
+            self.gfx.place(s, region.x, region.y, 1.0);
+        }
+        self.sync_ticker();
+        self.redraw();
+    }
+
+    /// Right-click on the favorite button: the same neck morph
+    /// and favorites page, grown out of the button itself.
+    pub fn open_favorites_button(&mut self) {
+        if self.fav_open {
+            return;
+        }
+        let btn = self.fav_rect();
+        let target = self.fav_button_target();
+        self.end_scroll();
+        self.fav_scroll = 0.0;
+        let m = self.s(24.0);
+        let x0 = (target.x.min(btn.x) - m).max(0.0).floor();
+        let y0 = (target.y.min(btn.y) - m).max(0.0).floor();
+        let x1 = ((target.x + target.w).max(btn.x + btn.w) + m).min(self.width).ceil();
+        let y1 = ((target.y + target.h).max(btn.y + btn.h) + m).min(self.height).ceil();
+        let region = Rect::new(x0, y0, x1 - x0, y1 - y0);
+        let (Ok(content), Ok(icon)) = (
+            self.gfx.gpu.layer(target.w as u32, target.h as u32),
+            self.gfx.gpu.layer(btn.w as u32, btn.h as u32),
+        ) else {
+            return;
+        };
+        let a = self.settings.anim;
+        let mut motion = crate::glass::spring::Motion::new(true, a.duration);
+        motion.damping = a.damping;
+        if !a.enabled || !a.morph_menu {
+            motion.finish();
+        }
+        self.fav_open = true;
+        self.fav_panel = Some(FavPanel { from_button: true, motion, region, target, pivot: btn, content, icon });
         self.paint_fav_icon();
         self.paint_fav_content();
         self.present_fav_panel();
@@ -1093,12 +1141,15 @@ impl App {
             return;
         }
         self.fav_open = false;
-        // Return to the folder of the currently open file.
+        // Return to the folder of the currently open file
+        // (sidebar entry only; the button page is an overlay).
+        if self.fav_panel.as_ref().is_none_or(|p| !p.from_button) {
         if let Some(parent) = self.current_path.parent().map(|p| p.to_path_buf()) {
             if parent != self.folder && parent.is_dir() {
                 let want = Some(self.current_path.clone());
                 self.load_folder(parent, want);
             }
+        }
         }
         let a = self.settings.anim;
         if a.enabled && a.morph_menu && self.fav_panel.as_ref().is_some_and(|p| p.motion.opening()) {
