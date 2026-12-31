@@ -50,7 +50,14 @@ fn save(app: &mut App, path: &Path) {
         floats.extend(app.panel_layer(&p).map(|l| (l, p.rect)));
     }
     if let Some((l, r)) = app.fav_layer() {
+        // Resident star layer on top of the glass (build 8: the
+        // resting glyph no longer lives in the glass layer).
+        let side = r.w;
         floats.push((l, r));
+        let kind = if app.fav_is_current() { 0 } else { 1 };
+        if let Some(star) = app.fav_star_layer(kind, side) {
+            floats.push((star, r));
+        }
     }
     if let Some((l, r)) = app.fav_entry_layer() {
         floats.push((l, r));
