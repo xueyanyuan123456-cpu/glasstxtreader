@@ -771,12 +771,12 @@ impl App {
         let scrolling = self.panel_scrolling(self.settings_open);
         self.gfx.over(&layer, || {
             let top = p.body.y;
-            for w in p.widgets.iter().filter(|w| w.r.y + w.r.h <= top) {
+            for w in p.widgets.iter().take(p.head) {
                 self.draw_widget(w, self.settings_open);
             }
             if !scrolling {
                 self.gfx.clip(p.body);
-                for w in p.widgets.iter().filter(|w| w.r.y + w.r.h > top) {
+                for w in p.widgets.iter().skip(p.head).filter(|w| w.r.y + w.r.h > top) {
                     self.draw_widget(w, self.settings_open);
                 }
                 self.gfx.unclip();
@@ -831,7 +831,7 @@ impl App {
             // glass rim above keeps the material read.
             let t = self.theme();
             self.gfx.fill(Rect::new(0.0, 0.0, p.rect.w, hh + g.radius), g.radius, rgb(t.card, 1.0));
-            for w in p.widgets.iter().filter(|w| w.r.y + w.r.h <= p.body.y) {
+            for w in p.widgets.iter().take(p.head) {
                 self.draw_widget(w, settings);
             }
         });

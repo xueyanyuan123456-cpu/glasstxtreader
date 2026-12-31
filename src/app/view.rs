@@ -45,6 +45,10 @@ pub struct Panel {
     /// Scrollable area (panel-local); widgets above it stay fixed.
     pub body: Rect,
     pub max_scroll: f32,
+    /// Fixed header widget count; body widgets scrolled into the
+    /// header zone must never be drawn as header (build 16 root
+    /// cause of settings title leak).
+    pub head: usize,
 }
 
 pub const ROW_H: f32 = 52.0;
@@ -209,7 +213,8 @@ impl App {
             wg.r.y -= off;
         }
         fixed.extend(body);
-        Panel { rect: Rect::new(x, py, w, ph), widgets: fixed, body: Rect::new(0.0, head, w, ph - head - self.s(4.0)), max_scroll }
+        let head_n = 6;
+        Panel { rect: Rect::new(x, py, w, ph), widgets: fixed, body: Rect::new(0.0, head, w, ph - head - self.s(4.0)), max_scroll, head: head_n }
     }
 
     pub fn settings_panel(&self) -> Panel {
@@ -300,7 +305,7 @@ impl App {
         }
         fixed.extend(body);
         let rect = Rect::new(self.width - w - m, top, w, ph);
-        Panel { rect, widgets: fixed, body: Rect::new(0.0, head, w, ph - head - self.s(4.0)), max_scroll }
+        Panel { rect, widgets: fixed, body: Rect::new(0.0, head, w, ph - head - self.s(4.0)), max_scroll, head: 2 }
     }
 
     /// Favorite button rect (window px), clamped inside the window.
