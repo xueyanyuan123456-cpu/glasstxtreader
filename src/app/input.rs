@@ -62,6 +62,8 @@ impl App {
         self.fav_box = None;
         self.fav_star_surfaces = [None, None, None];
         self.fav_anim = None;
+        self.fav_bubble_r = 0.0;
+        self.fav_star_key = (0, 0);
         self.fav_visible = self.settings.fav_pinned || self.fav_wake
             || self.fav_last_active.elapsed().as_secs_f32() < self.settings.fav_hide_delay;
         self.press = None;
@@ -170,11 +172,9 @@ impl App {
         // geometry instead of being stranded by the lock.
         self.fav_anim_until = None;
         self.fav_pending = None;
-        if self.fav_anim.take().is_some() {
-            for surf in self.fav_star_surfaces.iter().flatten() {
-                self.gfx.layer_reset(surf, 0.0, 0.0, 0.0);
-            }
-        }
+        self.fav_anim = None;
+        self.fav_bubble_r = 0.0;
+        self.fav_star_key = (0, 0);
         self.dirty_fav = true;
         self.invalidate();
     }
@@ -448,9 +448,8 @@ impl App {
             return None;
         }
         if id == Id::FavButton {
-            if self.fav_locked() {
-                return None;
-            }
+            // Click stays live during star/pin animation (retarget);
+            // drag movement is locked in drag_to instead.
             let r = self.fav_rect();
             self.fav_hover = true;
             self.fav_wake = true;
@@ -596,6 +595,9 @@ impl App {
                 }
             }
             Drag::FavButton(dx, dy, moved0) => {
+                if self.fav_locked() {
+                    return; // drag locked during animation; click still counts
+                }
                 let r = self.fav_rect();
                 let (nx, ny) = (x - dx, y - dy);
                 let moved = moved0 || (nx - r.x).abs() > self.s(4.0) || (ny - r.y).abs() > self.s(4.0);
@@ -1058,11 +1060,9 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 a.layout_cache.get_mut().clear();
                 a.fav_anim_until = None;
                 a.fav_pending = None;
-                if a.fav_anim.take().is_some() {
-                    for surf in a.fav_star_surfaces.iter().flatten() {
-                        a.gfx.layer_reset(surf, 0.0, 0.0, 0.0);
-                    }
-                }
+                a.fav_anim = None;
+                a.fav_bubble_r = 0.0;
+                a.fav_star_key = (0, 0);
                 a.invalidate();
             });
             let r = &*(lp.0 as *const RECT);
@@ -1181,7 +1181,14 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             let _ = ReleaseCapture();
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32;
+            let mut delta = ((wp.0 >> 16) & 0xffff) as i16 as f32;
+            // Coalesce queued wheel notches into one retarget.
+            unsafe {
+                let mut m = MSG::default();
+                while PeekMessageW(&mut m, Some(hwnd), WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE).as_bool() {
+                    delta += ((m.wParam.0 >> 16) & 0xffff) as i16 as f32;
+                }
+            }
             let (sx, sy) = xy(lp);
             let mut pt = POINT { x: sx as i32, y: sy as i32 };
             let _ = ScreenToClient(hwnd, &mut pt);

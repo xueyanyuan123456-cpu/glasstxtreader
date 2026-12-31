@@ -31,12 +31,57 @@ pub enum FavMotion {
 }
 
 /// Running favorite star/pin transition, copied from GlassView-Player
-/// build-new 114 (src/app_native.rs start_star_anim / start_pin_anim).
+/// build-new 114 (src/app_native.rs start_star_anim / start_pin_anim),
+/// but on resident layers: the button IS these layers at rest, so
+/// there is no finish hand-off. Keys are kept so a re-click can
+/// retarget from the current channel values (player build-new 91:
+/// click stays live during the animation).
 pub struct FavAnim {
     pub start: std::time::Instant,
     pub dur: f32,
-    /// Unfavorite glass bubble: redrawn per vsync (tick_glass_bubble).
+    /// Unfavorite glass bubble: glass layer redrawn per vsync.
     pub bubble: bool,
+    pub keys: FavKeys,
+}
+
+/// Every animated channel of the resident button layers.
+#[derive(Clone)]
+pub struct FavKeys {
+    pub on_kx: Vec<(f32, f32)>, pub on_ky: Vec<(f32, f32)>,
+    pub on_op: Vec<(f32, f32)>, pub on_dx: Vec<(f32, f32)>, pub on_dy: Vec<(f32, f32)>,
+    pub off_kx: Vec<(f32, f32)>, pub off_ky: Vec<(f32, f32)>,
+    pub off_op: Vec<(f32, f32)>, pub off_dx: Vec<(f32, f32)>, pub off_dy: Vec<(f32, f32)>,
+    pub ring_k: Vec<(f32, f32)>, pub ring_op: Vec<(f32, f32)>,
+    pub glass_op: Vec<(f32, f32)>,
+}
+
+pub fn eval_keys(keys: &[(f32, f32)], t: f32) -> f32 {
+    if keys.is_empty() { return 0.0; }
+    if t <= keys[0].0 { return keys[0].1; }
+    for w in keys.windows(2) {
+        if t <= w[1].0 {
+            let h = (w[1].0 - w[0].0).max(1e-6);
+            return w[0].1 + (w[1].1 - w[0].1) * (t - w[0].0) / h;
+        }
+    }
+    keys[keys.len() - 1].1
+}
+
+/// Retarget: start exactly at the current value, converge onto the
+/// target curve (player keyframes) with a short exponential blend.
+pub fn blend_keys(cur: f32, target: &[(f32, f32)], dur: f32) -> Vec<(f32, f32)> {
+    let base = eval_keys(target, 0.0);
+    let mut times: Vec<f32> = vec![0.0, 0.04, 0.09, 0.16, 0.26];
+    times.extend(target.iter().map(|k| k.0));
+    times.push(dur);
+    times.retain(|t| *t <= dur + 1e-6);
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    times.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    times.iter().map(|&t| {
+        let v = if t >= dur { eval_keys(target, dur) }
+            else { eval_keys(target, t) + (cur - base) * (-t / 0.12).exp() };
+        (t, v)
+    }).collect()
 }
 
 // Player tuning.rs defaults, verbatim (anim_star_* / anim_bubble_* / key_*).
@@ -101,10 +146,31 @@ pub struct NativeScroll {
     to: f32,
     start: std::time::Instant,
     speed: f32,
+    /// Initial velocity (px/s) for velocity-continuous retargeting.
+    vel0: f32,
     /// Anything that changes the picture ends the hand-off.
     key: u64,
     /// Which surface of the pair is showing.
     front: usize,
+    /// Cached tall layer: content range [layer_top, layer_top+layer_h]
+    /// already presented on the front surface; reused while the
+    /// scroll target stays inside it (no redraw/present per notch).
+    layer_top: f32,
+    layer_h: f32,
+    view: Rect,
+}
+
+impl NativeScroll {
+    /// Position and velocity of the ease curve right now.
+    fn pos_vel(&self) -> (f32, f32) {
+        let t = self.start.elapsed().as_secs_f32();
+        let s = self.speed;
+        let e = (-s * t).exp();
+        let b = self.vel0 - s * (self.to - self.from);
+        let pos = self.to + (self.from - self.to) * e + b * t * e;
+        let vel = -s * (self.from - self.to) * e + b * e * (1.0 - s * t);
+        (pos, vel)
+    }
 }
 
 pub struct Nav {
@@ -364,51 +430,79 @@ impl App {
         if self.nscroll.as_ref().is_some_and(|s| s.pane != pane) {
             self.end_scroll();
         }
-        // Where the picture is right now, and where it was heading.
-        let (from, target, front) = match &self.nscroll {
+        let speed = self.settings.anim.scroll_speed;
+        let key = self.scroll_key(pane);
+        // Where the picture is right now, its velocity, and its target.
+        let (from, vel, target) = match &self.nscroll {
             Some(s) => {
-                let k = (-s.speed * s.start.elapsed().as_secs_f32()).exp();
-                (s.to + (s.from - s.to) * k, s.to, s.front)
+                let (pos, vel) = s.pos_vel();
+                (pos, vel, s.to)
             }
-            None => (current, current, 1),
+            None => (current, 0.0, current),
         };
         let to = (target + delta).clamp(0.0, max);
-        if (to - from).abs() < 0.5 {
+        if (to - from).abs() < 0.5 && self.nscroll.is_some() {
             return true;
         }
-        let top = from.min(to).floor();
-        let height = (view.h + (to - from).abs()).ceil() + 2.0;
-        if height > view.h * 5.0 {
-            return false;
+        if (to - target).abs() < 0.5 && self.nscroll.is_none() {
+            return true; // at the edge; nothing to do
         }
-        let layer = match pane {
-            Pane::Page => self.page_layer(view, top, height),
-            Pane::List => self.list_layer(view, top, height),
-            Pane::Search => self.panel_body_layer(false, top, height),
-            Pane::Settings => self.panel_body_layer(true, top, height),
+        // Tall cached layer: cover the view plus a view above and
+        // below, so continuous notches reuse it without redraw.
+        let layer_h = (view.h * 3.0).min(max + view.h).max(view.h);
+        let want_top = (to.min(from) - view.h).clamp(0.0, (max + view.h - layer_h).max(0.0));
+        let reuse = self.nscroll.as_ref().is_some_and(|s| {
+            s.key == key && s.view == view
+                && to >= s.layer_top && to + view.h <= s.layer_top + s.layer_h
+                && from >= s.layer_top && from + view.h <= s.layer_top + s.layer_h
+        });
+        let first = self.nscroll.is_none();
+        let (front, layer_top, layer_h) = if reuse {
+            let s = self.nscroll.as_ref().unwrap();
+            (s.front, s.layer_top, s.layer_h)
+        } else {
+            let top = want_top.floor();
+            let height = layer_h.ceil() + 2.0;
+            if height > view.h * 5.0 {
+                return false;
+            }
+            let layer = match pane {
+                Pane::Page => self.page_layer(view, top, height),
+                Pane::List => self.list_layer(view, top, height),
+                Pane::Search => self.panel_body_layer(false, top, height),
+                Pane::Settings => self.panel_body_layer(true, top, height),
+            };
+            let Some(layer) = layer else { return false };
+            let back = 1 - self.nscroll.as_ref().map_or(1, |s| s.front);
+            let pair = match pane {
+                Pane::Page => &mut self.panes.page,
+                Pane::List => &mut self.panes.list,
+                Pane::Search => &mut self.panes.search,
+                Pane::Settings => &mut self.panes.settings,
+            };
+            let [a, b] = pair;
+            let (Some(a), Some(b)) = (a, b) else { return false };
+            let (show, hide) = if back == 0 { (a, b) } else { (b, a) };
+            self.device_lost |= !self.gfx.present(show, &layer);
+            self.gfx.set_container(&boxv, view);
+            self.panes_hidden[pane as usize] = false;
+            self.gfx.set(show, 0.0, top - from, 1.0);
+            self.gfx.set_opacity(hide, 0.0);
+            (back, top, height)
         };
-        let Some(layer) = layer else { return false };
-        let speed = self.settings.anim.scroll_speed;
-        let back = 1 - front;
-        let pair = match pane {
-            Pane::Page => &mut self.panes.page,
-            Pane::List => &mut self.panes.list,
-            Pane::Search => &mut self.panes.search,
-            Pane::Settings => &mut self.panes.settings,
-        };
-        let [a, b] = pair;
-        let (Some(a), Some(b)) = (a, b) else { return false };
-        let (show, hide) = if back == 0 { (a, b) } else { (b, a) };
-        self.device_lost |= !self.gfx.present(show, &layer);
-        self.gfx.set_container(&boxv, view);
-        self.panes_hidden[pane as usize] = false;
-        self.gfx.set(show, 0.0, top - from, 1.0);
-        self.gfx.ease_y(show, top - from, top - to, speed);
-        self.gfx.set_opacity(hide, 0.0);
-        // State first, then redraw the main scene without this pane's
-        // text/thumb, and only then commit the native layer visible:
-        // both reach DWM for the same composition, so no frame ever
-        // shows the text twice (or the thumb already at its target).
+        // Retarget the compositor animation with continuous velocity.
+        // Offset space: layer_top - pos, so velocity flips sign.
+        {
+            let pair = match pane {
+                Pane::Page => &self.panes.page,
+                Pane::List => &self.panes.list,
+                Pane::Search => &self.panes.search,
+                Pane::Settings => &self.panes.settings,
+            };
+            if let Some(show) = &pair[front] {
+                self.gfx.ease_y_v(show, layer_top - from, layer_top - to, -vel, speed);
+            }
+        }
         match pane {
             Pane::Page => {
                 self.scroll_y = to;
@@ -421,14 +515,21 @@ impl App {
             Pane::Search => self.search_scroll = to,
             Pane::Settings => self.settings_scroll = to,
         }
-        let key = self.scroll_key(pane);
-        self.nscroll = Some(NativeScroll { pane, from, to, start: std::time::Instant::now(), speed, key, front: back });
-        self.show_thumb(pane, view, max, from, to, speed);
-        self.redraw();
-        self.render();
+        self.nscroll = Some(NativeScroll {
+            pane, from, to, start: std::time::Instant::now(), speed,
+            vel0: vel, key, front, layer_top, layer_h, view,
+        });
+        self.show_thumb(pane, view, max, from, to, vel, speed);
+        if first {
+            // Only the first notch redraws the main scene (without
+            // this pane's text/thumb) and the backdrop; continuous
+            // notches above touched nothing but animation properties.
+            self.redraw();
+            self.render();
+        }
         self.gfx.commit();
         unsafe {
-            let _ = SetTimer(Some(self.hwnd), TIMER_SCROLL, (7000.0 / speed) as u32 + 30, None);
+            SetTimer(Some(self.hwnd), TIMER_SCROLL, (7000.0 / speed) as u32 + 30, None);
         }
         true
     }
@@ -515,21 +616,31 @@ impl App {
 
     /// Thumb as its own compositor layer, eased with the same curve
     /// and speed as the scroll layer. Caller commits.
-    fn show_thumb(&mut self, pane: Pane, view: Rect, max: f32, from: f32, to: f32, speed: f32) {
+    fn show_thumb(&mut self, pane: Pane, view: Rect, max: f32, from: f32, to: f32, vel: f32, speed: f32) {
         let (Some((x, w, th, y_from)), Some((_, _, _, y_to))) =
             (self.thumb_geom(pane, view, max, from), self.thumb_geom(pane, view, max, to))
         else {
             return;
         };
-        let Some(layer) = self.gfx.gpu.layer(w as u32, th as u32).ok() else { return };
         let ink = crate::theme::by_id(&self.settings.page_theme).ink;
-        self.gfx.paint(&layer, || {
-            self.gfx.fill(Rect::new(0.0, 0.0, w, th), w / 2.0, super::gfx::rgb(ink, 0.3));
-        });
-        if let Some(s) = &mut self.thumb_surface {
-            self.device_lost |= !self.gfx.present(s, &layer);
+        let key = (w as u32, th as u32, ink);
+        if key != self.thumb_key {
+            self.thumb_key = key;
+            let Some(layer) = self.gfx.gpu.layer(w as u32, th as u32).ok() else { return };
+            self.gfx.paint(&layer, || {
+                self.gfx.fill(Rect::new(0.0, 0.0, w, th), w / 2.0, super::gfx::rgb(ink, 0.3));
+            });
+            if let Some(s) = &mut self.thumb_surface {
+                self.device_lost |= !self.gfx.present(s, &layer);
+            }
+        }
+        // Thumb velocity mirrors scroll velocity through the track.
+        let travel = (y_to - y_from).abs();
+        let dist = (to - from).abs().max(1.0);
+        let thumb_vel = vel * travel / dist;
+        if let Some(s) = &self.thumb_surface {
             self.gfx.set(s, x, y_from, 1.0);
-            self.gfx.ease_y(s, y_from, y_to, speed);
+            self.gfx.ease_y_v(s, y_from, y_to, thumb_vel, speed);
         }
     }
 
@@ -637,16 +748,82 @@ impl App {
         self.fav_sync();
     }
 
-    /// Hand the glyph back to the button surface (player
-    /// finish_star_anim): hide the three layers BEFORE presenting the
-    /// button, same commit, so no frame double-stacks star + ring.
+    /// Animation end: the resident layers already sit at their final
+    /// values (keyframe End holds), so finishing only clears state.
+    /// No layer is hidden, nothing is redrawn, no hand-off frame.
     pub fn finish_fav_anim(&mut self) {
         self.fav_anim = None;
-        for surf in self.fav_star_surfaces.iter().flatten() {
-            self.gfx.layer_reset(surf, 0.0, 0.0, 0.0);
+        if self.fav_bubble_r > 0.0 {
+            // Same glass layer redrawn at resting radius/params.
+            self.fav_bubble_r = 0.0;
+            self.dirty_fav = true;
         }
-        self.dirty_fav = true;
-        self.redraw();
+        self.fav_schedule();
+    }
+
+    /// Current channel values, for retargeting an interrupted anim.
+    fn fav_current(&self) -> FavKeys {
+        let rest = |op: f32| vec![(0.0, op)];
+        let one = vec![(0.0, 1.0)];
+        let zero = vec![(0.0, 0.0)];
+        match &self.fav_anim {
+            Some(a) => {
+                let t = a.start.elapsed().as_secs_f32().min(a.dur);
+                let k = &a.keys;
+                let at = |keys: &Vec<(f32, f32)>| vec![(0.0, eval_keys(keys, t))];
+                FavKeys {
+                    on_kx: at(&k.on_kx), on_ky: at(&k.on_ky), on_op: at(&k.on_op),
+                    on_dx: at(&k.on_dx), on_dy: at(&k.on_dy),
+                    off_kx: at(&k.off_kx), off_ky: at(&k.off_ky), off_op: at(&k.off_op),
+                    off_dx: at(&k.off_dx), off_dy: at(&k.off_dy),
+                    ring_k: at(&k.ring_k), ring_op: at(&k.ring_op),
+                    glass_op: at(&k.glass_op),
+                }
+            }
+            None => {
+                let on = self.fav_is_current();
+                FavKeys {
+                    on_kx: one.clone(), on_ky: one.clone(), on_op: rest(if on { 1.0 } else { 0.0 }),
+                    on_dx: zero.clone(), on_dy: zero.clone(),
+                    off_kx: one.clone(), off_ky: one.clone(), off_op: rest(if on { 0.0 } else { 1.0 }),
+                    off_dx: zero.clone(), off_dy: zero.clone(),
+                    ring_k: one, ring_op: zero.clone(), glass_op: rest(1.0),
+                }
+            }
+        }
+    }
+
+    /// Push blended keys to the resident layers and commit once.
+    fn fav_apply(&mut self, keys: FavKeys, dur: f32, bubble: bool) {
+        let btn = self.fav_rect();
+        let side = (btn.w * 2.0).round().max(2.0);
+        let c = side / 2.0;
+        if let [Some(on), Some(off), Some(ring)] = &self.fav_star_surfaces {
+            self.gfx.keys_scale_xy(on, c, c, &keys.on_kx, &keys.on_ky);
+            self.gfx.keys_opacity(on, &keys.on_op);
+            self.gfx.keys_offset_x(on, &keys.on_dx);
+            self.gfx.keys_offset_y(on, &keys.on_dy);
+            self.gfx.keys_scale_xy(off, c, c, &keys.off_kx, &keys.off_ky);
+            self.gfx.keys_opacity(off, &keys.off_op);
+            self.gfx.keys_offset_x(off, &keys.off_dx);
+            self.gfx.keys_offset_y(off, &keys.off_dy);
+            self.gfx.keys_scale(ring, c, c, &keys.ring_k);
+            self.gfx.keys_opacity(ring, &keys.ring_op);
+        }
+        if let Some(glass) = &self.fav_surface {
+            self.gfx.keys_opacity(glass, &keys.glass_op);
+        }
+        if self.fav_anim.as_ref().is_some_and(|a| a.bubble) && !bubble {
+            self.fav_bubble_from = self.fav_bubble_r;
+        }
+        if bubble {
+            self.fav_bubble_r = 0.0;
+        }
+        self.fav_anim = Some(FavAnim { start: std::time::Instant::now(), dur, bubble, keys });
+        self.fav_lock(dur);
+        self.gfx.commit();
+        self.fav_schedule();
+        self.sync_ticker();
     }
 
     pub fn fav_entry_target(&self) -> f32 {
@@ -664,133 +841,152 @@ impl App {
         }
     }
 
-    /// Player start_star_anim: yellow/white/ring layers drawn once,
-    /// compositor keyframes do all motion. Favorite = yellow pop +
-    /// ring burst; unfavorite = glass bubble + wobble + white spring.
+    /// Player start_star_anim on resident layers; re-click retargets
+    /// from current values instead of waiting (player build-new 91).
     pub fn start_star_anim(&mut self, favorited: bool) {
         self.fav_visible = true;
         if !self.settings.anim.enabled {
+            self.fav_anim = None;
+            self.fav_anim_until = None;
             self.dirty_fav = true;
             self.fav_schedule();
             return;
         }
-        let btn = self.fav_rect();
-        let side = (btn.w * 2.0).round().max(2.0);
-        let c = side / 2.0;
-        // Draw the three layers once (player draw_star_layer).
-        for kind in 0..3 {
-            if let Some(layer) = self.fav_star_layer(kind, side) {
-                if let Some(surf) = &mut self.fav_star_surfaces[kind] {
-                    self.device_lost |= !self.gfx.present(surf, &layer);
-                }
-            }
-        }
-        let [on, off, ring] = &self.fav_star_surfaces;
-        if let (Some(on), Some(off), Some(ring)) = (on, off, ring) {
-            for surf in [on, off, ring] {
-                self.gfx.layer_reset(surf, 0.0, 0.0, 1.0);
-            }
-            if favorited {
-                self.gfx.keys_scale(on, c, c, &spring_keys(0.2, 1.0, STAR_DELAY, STAR_RESPONSE, STAR_DAMPING, STAR_S));
-                self.gfx.keys_opacity(on, KEY_FAV_ON_FADE);
-                self.gfx.keys_scale(off, c, c, KEY_FAV_OFF_SCALE);
-                self.gfx.keys_opacity(off, KEY_FAV_OFF_FADE);
-                self.gfx.keys_scale(ring, c, c, &spring_keys(0.3, 1.0, 0.08, 0.34, 1.0, 0.42));
-                self.gfx.keys_opacity(ring, KEY_RING_FADE);
-            } else {
-                // Bubble replaces the ring; radius recomputed per vsync
-                // in tick_glass_bubble, opacity keys run on DWM.
-                self.gfx.keys_opacity(ring, KEY_BUBBLE_OPACITY);
-                self.gfx.keys_scale(on, c, c, KEY_WOBBLE_SCALE);
-                self.gfx.keys_opacity(on, KEY_YELLOW_FADE);
-                let wobble: Vec<(f32, f32)> = KEY_WOBBLE_X.iter().map(|&(t, v)| (t, v * self.scale)).collect();
-                self.gfx.keys_offset_x(on, &wobble);
-                self.gfx.keys_scale(off, c, c, &spring_keys(0.35, 1.0, 0.70, 0.38, 0.52, 0.42));
-                self.gfx.keys_opacity(off, KEY_WHITE_FADE);
-            }
-        }
+        let cur = self.fav_current();
+        let at = |k: &Vec<(f32, f32)>| k[0].1;
         let dur = if favorited { STAR_SECONDS } else { BUBBLE_S };
-        self.fav_anim = Some(FavAnim { start: std::time::Instant::now(), dur, bubble: !favorited });
-        self.fav_lock(dur);
-        // Button surface drops its star (and circle, for the bubble).
+        let wobble: Vec<(f32, f32)> = KEY_WOBBLE_X.iter().map(|&(t, v)| (t, v * self.scale)).collect();
+        let zero: Vec<(f32, f32)> = vec![(0.0, 0.0), (dur, 0.0)];
+        let keys = if favorited {
+            let on_k = spring_keys(0.2, 1.0, STAR_DELAY, STAR_RESPONSE, STAR_DAMPING, STAR_S);
+            FavKeys {
+                on_kx: blend_keys(at(&cur.on_kx), &on_k, dur),
+                on_ky: blend_keys(at(&cur.on_ky), &on_k, dur),
+                on_op: blend_keys(at(&cur.on_op), KEY_FAV_ON_FADE, dur),
+                on_dx: blend_keys(at(&cur.on_dx), &zero, dur),
+                on_dy: blend_keys(at(&cur.on_dy), &zero, dur),
+                off_kx: blend_keys(at(&cur.off_kx), KEY_FAV_OFF_SCALE, dur),
+                off_ky: blend_keys(at(&cur.off_ky), KEY_FAV_OFF_SCALE, dur),
+                off_op: blend_keys(at(&cur.off_op), KEY_FAV_OFF_FADE, dur),
+                off_dx: blend_keys(at(&cur.off_dx), &zero, dur),
+                off_dy: blend_keys(at(&cur.off_dy), &zero, dur),
+                ring_k: blend_keys(at(&cur.ring_k), &spring_keys(0.3, 1.0, 0.08, 0.34, 1.0, 0.42), dur),
+                ring_op: blend_keys(at(&cur.ring_op), KEY_RING_FADE, dur),
+                glass_op: blend_keys(at(&cur.glass_op), &[(0.0, 1.0), (dur, 1.0)], dur),
+            }
+        } else {
+            let off_k = spring_keys(0.35, 1.0, 0.70, 0.38, 0.52, 0.42);
+            FavKeys {
+                on_kx: blend_keys(at(&cur.on_kx), KEY_WOBBLE_SCALE, dur),
+                on_ky: blend_keys(at(&cur.on_ky), KEY_WOBBLE_SCALE, dur),
+                on_op: blend_keys(at(&cur.on_op), KEY_YELLOW_FADE, dur),
+                on_dx: blend_keys(at(&cur.on_dx), &wobble, dur),
+                on_dy: blend_keys(at(&cur.on_dy), &zero, dur),
+                off_kx: blend_keys(at(&cur.off_kx), &off_k, dur),
+                off_ky: blend_keys(at(&cur.off_ky), &off_k, dur),
+                off_op: blend_keys(at(&cur.off_op), KEY_WHITE_FADE, dur),
+                off_dx: blend_keys(at(&cur.off_dx), &zero, dur),
+                off_dy: blend_keys(at(&cur.off_dy), &zero, dur),
+                ring_k: blend_keys(at(&cur.ring_k), &[(0.0, 1.0), (dur, 1.0)], dur),
+                ring_op: blend_keys(at(&cur.ring_op), &zero, dur),
+                glass_op: blend_keys(at(&cur.glass_op), KEY_BUBBLE_OPACITY, dur),
+            }
+        };
+        // Glass layer content: full circle now; bubble ticks shrink it.
         self.dirty_fav = true;
-        self.gfx.commit();
-        self.fav_schedule();
-        self.sync_ticker();
+        self.fav_apply(keys, dur, !favorited);
     }
 
-    /// Player start_pin_anim: pin = squash/stretch/slam, unpin =
-    /// side-to-side wiggle with a small lift. Star layer only.
+    /// Player start_pin_anim; star layer only, retargetable by click.
     pub fn start_pin_anim(&mut self, pinned: bool) {
         self.fav_visible = true;
         if !self.settings.anim.enabled {
+            self.fav_anim = None;
+            self.fav_anim_until = None;
             self.dirty_fav = true;
             self.fav_schedule();
             return;
         }
-        let btn = self.fav_rect();
-        let side = (btn.w * 2.0).round().max(2.0);
-        let c = side / 2.0;
-        let kind = if self.fav_is_current() { 0 } else { 1 };
-        for k in 0..3 {
-            if let Some(layer) = self.fav_star_layer(k, side) {
-                if let Some(surf) = &mut self.fav_star_surfaces[k] {
-                    self.device_lost |= !self.gfx.present(surf, &layer);
-                }
-            }
-            if let Some(surf) = &self.fav_star_surfaces[k] {
-                self.gfx.layer_reset(surf, 0.0, 0.0, if k == kind { 1.0 } else { 0.0 });
-            }
-        }
-        if let Some(star) = &self.fav_star_surfaces[kind] {
-            let (kx, ky, dx, dy) = if pinned {
-                (KEY_PIN_ON_KX, KEY_PIN_ON_KY, &[(0.0, 0.0), (0.58, 0.0)][..], KEY_PIN_ON_DY)
+        let cur = self.fav_current();
+        let at = |k: &Vec<(f32, f32)>| k[0].1;
+        let dur = PIN_DUR;
+        let kind_on = self.fav_is_current();
+        let (kx, ky, dx, dy): (&[(f32, f32)], &[(f32, f32)], Vec<(f32, f32)>, Vec<(f32, f32)>) = if pinned {
+            (KEY_PIN_ON_KX, KEY_PIN_ON_KY, vec![(0.0, 0.0), (0.58, 0.0)],
+             KEY_PIN_ON_DY.iter().map(|&(t, v)| (t, v * self.scale)).collect())
+        } else {
+            (KEY_PIN_OFF_KX, KEY_PIN_OFF_KY,
+             KEY_PIN_OFF_DX.iter().map(|&(t, v)| (t, v * self.scale)).collect(),
+             KEY_PIN_OFF_DY.iter().map(|&(t, v)| (t, v * self.scale)).collect())
+        };
+        let zero: Vec<(f32, f32)> = vec![(0.0, 0.0), (dur, 0.0)];
+        let one: Vec<(f32, f32)> = vec![(0.0, 1.0), (dur, 1.0)];
+        let star = |cur_kx: &Vec<(f32, f32)>, cur_ky: &Vec<(f32, f32)>,
+                    cur_op: &Vec<(f32, f32)>, cur_dx: &Vec<(f32, f32)>, cur_dy: &Vec<(f32, f32)>, active: bool| {
+            if active {
+                (blend_keys(at(cur_kx), kx, dur), blend_keys(at(cur_ky), ky, dur),
+                 blend_keys(at(cur_op), &one, dur), blend_keys(at(cur_dx), &dx, dur),
+                 blend_keys(at(cur_dy), &dy, dur))
             } else {
-                (KEY_PIN_OFF_KX, KEY_PIN_OFF_KY, KEY_PIN_OFF_DX, KEY_PIN_OFF_DY)
-            };
-            self.gfx.keys_scale_xy(star, c, c, kx, ky);
-            let dx: Vec<(f32, f32)> = dx.iter().map(|&(t, v)| (t, v * self.scale)).collect();
-            let dy: Vec<(f32, f32)> = dy.iter().map(|&(t, v)| (t, v * self.scale)).collect();
-            self.gfx.keys_offset_x(star, &dx);
-            self.gfx.keys_offset_y(star, &dy);
-        }
-        self.fav_anim = Some(FavAnim { start: std::time::Instant::now(), dur: PIN_DUR, bubble: false });
-        self.fav_lock(PIN_DUR);
+                (blend_keys(at(cur_kx), &one, dur), blend_keys(at(cur_ky), &one, dur),
+                 blend_keys(at(cur_op), &zero, dur), blend_keys(at(cur_dx), &zero, dur),
+                 blend_keys(at(cur_dy), &zero, dur))
+            }
+        };
+        let (on_kx, on_ky, on_op, on_dx, on_dy) =
+            star(&cur.on_kx, &cur.on_ky, &cur.on_op, &cur.on_dx, &cur.on_dy, kind_on);
+        let (off_kx, off_ky, off_op, off_dx, off_dy) =
+            star(&cur.off_kx, &cur.off_ky, &cur.off_op, &cur.off_dx, &cur.off_dy, !kind_on);
+        let keys = FavKeys {
+            on_kx, on_ky, on_op, on_dx, on_dy,
+            off_kx, off_ky, off_op, off_dx, off_dy,
+            ring_k: blend_keys(at(&cur.ring_k), &one, dur),
+            ring_op: blend_keys(at(&cur.ring_op), &zero, dur),
+            glass_op: blend_keys(at(&cur.glass_op), &one, dur),
+        };
         self.dirty_fav = true;
-        self.gfx.commit();
-        self.fav_schedule();
+        self.fav_apply(keys, dur, false);
     }
 
-    /// One vsync of the unfavorite glass bubble (player
-    /// tick_glass_bubble): ease-out growth past the ring, then spring
-    /// shrink back to exactly ring size; refraction recomputed live.
+    /// One vsync of the unfavorite glass bubble: the resident glass
+    /// layer itself grows past the ring then springs back to exactly
+    /// the resting radius, refraction recomputed live. Interrupting
+    /// into favorite/pin springs the radius back to full instead.
     pub fn tick_glass_bubble(&mut self) {
         let Some(a) = &self.fav_anim else { return };
-        if !a.bubble {
-            return;
-        }
         let btn = self.fav_rect();
         let side = (btn.w * 2.0).round().max(2.0);
-        let radius = btn.w * (11.5 / 46.0);
-        let ring_r = ((btn.w - 2.0) / 2.0).max(1.0);
+        let full_r = btn.w / 2.0;
         let elapsed = a.start.elapsed().as_secs_f32();
-        let r = if elapsed < BUBBLE_PHASE {
-            let t = (elapsed / BUBBLE_PHASE).clamp(0.0, 1.0);
-            let ease = 1.0 - (1.0 - t).powi(3);
-            radius * BUBBLE_START + (ring_r * BUBBLE_GROW - radius * BUBBLE_START) * ease
+        let r = if a.bubble {
+            let radius = btn.w * (11.5 / 46.0);
+            if elapsed < BUBBLE_PHASE {
+                let t = (elapsed / BUBBLE_PHASE).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(3);
+                radius * BUBBLE_START + (full_r * BUBBLE_GROW - radius * BUBBLE_START) * ease
+            } else {
+                let e = crate::glass::spring::step_response(elapsed - BUBBLE_PHASE, BUBBLE_RESPONSE, BUBBLE_DAMPING);
+                full_r * BUBBLE_GROW + (full_r - full_r * BUBBLE_GROW) * e
+            }
+        } else if self.fav_bubble_r > 0.0 && (self.fav_bubble_r - full_r).abs() > 0.25 {
+            // Interrupted bubble: spring radius back to resting.
+            let e = crate::glass::spring::step_response(elapsed, BUBBLE_RESPONSE, BUBBLE_DAMPING);
+            self.fav_bubble_from + (full_r - self.fav_bubble_from) * e
         } else {
-            let e = crate::glass::spring::step_response(elapsed - BUBBLE_PHASE, BUBBLE_RESPONSE, BUBBLE_DAMPING);
-            ring_r * BUBBLE_GROW + (ring_r - ring_r * BUBBLE_GROW) * e
+            return;
         };
+        self.fav_bubble_r = r;
         if let Some(layer) = self.fav_bubble_layer(side, r) {
-            if let Some(surf) = &mut self.fav_star_surfaces[2] {
+            if let Some(surf) = &mut self.fav_surface {
                 self.device_lost |= !self.gfx.present(surf, &layer);
             }
         }
     }
 
     pub fn toggle_favorite(&mut self) {
-        if self.fav_locked() || self.current_path.as_os_str().is_empty() {
+        // Player build-new 91: click stays live during the animation
+        // and retargets it; only drag/wheel/middle-click are locked.
+        if self.current_path.as_os_str().is_empty() {
             return;
         }
         let on = self.favorites.toggle(&self.current_path.clone());

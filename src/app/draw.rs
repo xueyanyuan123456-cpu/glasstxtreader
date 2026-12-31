@@ -582,80 +582,58 @@ impl App {
         }
     }
 
-    /// Favorite button glass circle (settings.glass). During a star
-    /// transition the glyph lives on its own layers (player 114);
-    /// during the unfavorite bubble the circle itself is replaced by
-    /// the live bubble layer.
+    /// Resident glass circle layer (settings.glass) + hover + pin dot.
+    /// The star glyphs live on their own resident layers; nothing is
+    /// swapped in or out at animation start/finish.
     pub fn fav_layer(&self) -> Option<(crate::glass::renderer::Layer, Rect)> {
         let l = self.layers.as_ref()?;
         let btn = self.fav_rect();
         let side = (btn.w * 2.0).round().max(2.0);
         let region = Rect::new(btn.x - (side - btn.w) / 2.0, btn.y - (side - btn.h) / 2.0, side, side);
         let layer = self.cached_layer(3, region.w, region.h)?;
-        let bubble = self.fav_anim.as_ref().is_some_and(|a| a.bubble);
-        if !bubble {
-            let g = self.settings.glass;
-            let t = self.theme();
-            let d = btn.w;
-            let c = side / 2.0;
-            let shape = Rect::new(c - d / 2.0, c - d / 2.0, d, d);
-            let opacity = (g.opacity + 0.30).min(0.92);
-            let glass = GlassParams {
-                client: region.array(),
-                shape: shape.array(),
-                frame_radius_unit: [self.width, self.height, d / 2.0, self.scale],
-                look: [if t.dark { 0.35 } else { 0.0 }, 1.0, g.refraction, g.dispersion],
-                tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
-                extra: [g.vibrancy, g.rim, g.lens, 0.0],
-            };
-            let _ = self.gfx.fx.draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Rest);
-            self.gfx.over(&layer, || {
-                if self.fav_hover {
-                    self.gfx.fill(shape, d / 2.0, rgb(0xFFFFFF, 0.10));
-                }
-                if self.fav_anim.is_none() {
-                    // Resting glyph; player optical size 11.5/46 of edge.
-                    let star_r = d * (11.5 / 46.0);
-                    if self.fav_is_current() {
-                        self.gfx.star(c, c, star_r, rgb(0xF5B301, 1.0), true, self.s(1.6));
-                    } else {
-                        self.gfx.star(c, c, star_r, rgb(t.ink, 0.85), false, self.s(1.8));
-                    }
-                }
-                if self.settings.fav_pinned {
-                    let pr = self.s(3.5);
-                    self.gfx.fill(Rect::new(c + d * 0.30, c - d * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
-                }
-            });
-        } else {
-            // Transparent while the bubble owns the circle; pin dot stays.
-            self.gfx.paint(&layer, || {
-                if self.settings.fav_pinned {
-                    let t = self.theme();
-                    let pr = self.s(3.5);
-                    let c = side / 2.0;
-                    self.gfx.fill(Rect::new(c + btn.w * 0.30, c - btn.w * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
-                }
-            });
-        }
+        let g = self.settings.glass;
+        let t = self.theme();
+        let d = btn.w;
+        let c = side / 2.0;
+        let shape = Rect::new(c - d / 2.0, c - d / 2.0, d, d);
+        let opacity = (g.opacity + 0.30).min(0.92);
+        let glass = GlassParams {
+            client: region.array(),
+            shape: shape.array(),
+            frame_radius_unit: [self.width, self.height, d / 2.0, self.scale],
+            look: [if t.dark { 0.35 } else { 0.0 }, 1.0, g.refraction, g.dispersion],
+            tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
+            extra: [g.vibrancy, g.rim, g.lens, 0.0],
+        };
+        let _ = self.gfx.fx.draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Rest);
+        self.gfx.over(&layer, || {
+            if self.fav_hover {
+                self.gfx.fill(shape, d / 2.0, rgb(0xFFFFFF, 0.10));
+            }
+            if self.settings.fav_pinned {
+                let pr = self.s(3.5);
+                self.gfx.fill(Rect::new(c + d * 0.30, c - d * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
+            }
+        });
         Some((layer, region))
     }
 
-    /// One transition glyph layer, drawn once (player draw_star_layer):
+    /// One resident glyph layer, drawn once per size/theme:
     /// 0 yellow star, 1 white star, 2 gold ring with 8 sparkle dots.
+    /// Yellow is the resting gold at full alpha; keyframes fade it.
     pub fn fav_star_layer(&self, kind: usize, side: f32) -> Option<crate::glass::renderer::Layer> {
         let btn = self.fav_rect();
         let radius = btn.w * (11.5 / 46.0);
         let layer = self.gfx.gpu.layer(side as u32, side as u32).ok()?;
         let c = side / 2.0;
         self.gfx.paint(&layer, || match kind {
-            0 => self.gfx.star(c, c, radius, rgb(0xFFD61A, 0.92), true, self.s(1.6)),
+            0 => self.gfx.star(c, c, radius, rgb(0xF5B301, 1.0), true, self.s(1.6)),
             1 => {
                 let t = self.theme();
                 self.gfx.star(c, c, radius, rgb(t.ink, 0.85), false, self.s(1.8));
             }
             _ => {
-                let gold = rgb(0xFFD61A, 0.95);
+                let gold = rgb(0xF5B301, 0.95);
                 let r = radius * 1.75;
                 self.gfx.ring(c, c, r, gold, radius * 0.16);
                 for i in 0..8 {
@@ -672,16 +650,24 @@ impl App {
         Some(layer)
     }
 
-    /// Glass bubble at radius `r` (player draw_glass_bubble): same
-    /// liquid-glass shader as the button, refraction recomputed at
-    /// the live radius every vsync, never a scaled picture.
+    /// Glass bubble at radius `r`: the resident glass layer redrawn
+    /// with the same shader/params as resting, refraction recomputed
+    /// at the live radius every vsync, never a scaled picture. At
+    /// r = btn.w/2 this is pixel-identical to fav_layer.
     pub fn fav_bubble_layer(&self, side: f32, r: f32) -> Option<crate::glass::renderer::Layer> {
         let l = self.layers.as_ref()?;
         let btn = self.fav_rect();
         let region = Rect::new(btn.x - (side - btn.w) / 2.0, btn.y - (side - btn.h) / 2.0, side, side);
         let layer = self.cached_layer(5, region.w, region.h)?;
         if r <= 1.0 {
-            self.gfx.paint(&layer, || {});
+            self.gfx.paint(&layer, || {
+                if self.settings.fav_pinned {
+                    let t = self.theme();
+                    let pr = self.s(3.5);
+                    let c = side / 2.0;
+                    self.gfx.fill(Rect::new(c + btn.w * 0.30, c - btn.w * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
+                }
+            });
             return Some(layer);
         }
         let g = self.settings.glass;
@@ -698,11 +684,15 @@ impl App {
             extra: [g.vibrancy, g.rim, g.lens, 0.0],
         };
         let _ = self.gfx.fx.draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Rest);
-        if self.fav_hover {
-            self.gfx.over(&layer, || {
+        self.gfx.over(&layer, || {
+            if self.fav_hover {
                 self.gfx.fill(shape, r, rgb(0xFFFFFF, 0.10));
-            });
-        }
+            }
+            if self.settings.fav_pinned {
+                let pr = self.s(3.5);
+                self.gfx.fill(Rect::new(c + btn.w * 0.30, c - btn.w * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
+            }
+        });
         Some(layer)
     }
 
@@ -714,15 +704,47 @@ impl App {
             }
             return;
         }
+        let btn = self.fav_rect();
+        let side = (btn.w * 2.0).round().max(2.0);
+        // Star content only on size/theme change; presenting content
+        // does not touch the running keyframe properties.
+        let key = (side as u32, self.theme().ink);
+        if key != self.fav_star_key {
+            self.fav_star_key = key;
+            for kind in 0..3 {
+                if let Some(layer) = self.fav_star_layer(kind, side) {
+                    if let Some(surf) = &mut self.fav_star_surfaces[kind] {
+                        self.device_lost |= !self.gfx.present(surf, &layer);
+                    }
+                }
+            }
+        }
+        // Resting glyph state when no transition is running (file
+        // switch, resize, recover): same layers, final values.
+        if self.fav_anim.is_none() {
+            let on = self.fav_is_current();
+            let ops = [if on { 1.0 } else { 0.0 }, if on { 0.0 } else { 1.0 }, 0.0];
+            for (surf, op) in self.fav_star_surfaces.iter().flatten().zip(ops) {
+                self.gfx.layer_reset(surf, 0.0, 0.0, op);
+            }
+            if let Some(glass) = &self.fav_surface {
+                self.gfx.set_opacity(glass, 1.0);
+            }
+            self.fav_bubble_r = 0.0;
+        }
+        // Glass content: bubble ticks own it while bubbling.
+        let bubbling = self.fav_anim.as_ref().is_some_and(|a| a.bubble)
+            || (self.fav_anim.is_some() && self.fav_bubble_r > 0.0);
         let Some((layer, region)) = self.fav_layer() else { return };
+        if !bubbling {
+            if let Some(s) = &mut self.fav_surface {
+                self.device_lost |= !self.gfx.present(s, &layer);
+            }
+        }
         let a = self.settings.anim;
         let rise = self.s(14.0);
         let locked = self.fav_locked();
         let visible = self.fav_visible;
-        if let Some(s) = &mut self.fav_surface {
-            self.device_lost |= !self.gfx.present(s, &layer);
-            self.gfx.layer_reset(s, 0.0, 0.0, 1.0);
-        }
         if let Some(v) = &self.fav_box {
             match pending {
                 Some(super::motion::FavMotion::Show) => {
@@ -732,8 +754,6 @@ impl App {
                     self.gfx.fav_box_animate(v, region.x, region.y, region.w, false, rise, &a);
                 }
                 None => {
-                    // Backdrop/drag refresh: move the container without
-                    // stomping a running show/hide animation.
                     if !locked {
                         self.gfx.fav_box_place(v, region.x, region.y, if visible { 1.0 } else { 0.0 });
                     }

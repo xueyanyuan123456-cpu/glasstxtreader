@@ -347,15 +347,24 @@ impl Gfx {
         }
     }
 
-    /// Exponential ease-out of the Y offset (the wheel-scroll feel), with
-    /// exact slopes at every key so DWM interpolates smoothly at any Hz.
-    pub fn ease_y(&self, s: &Surface, from: f32, to: f32, speed: f32) {
+    /// Exponential ease with a given initial velocity, so retargeting
+    /// mid-scroll does not jump speed: y = to + (from-to)e^-st + B t e^-st
+    /// with B chosen so y'(0) = vel0. Exact slopes at every key.
+    pub fn ease_y_v(&self, s: &Surface, from: f32, to: f32, vel0: f32, speed: f32) {
         let Some(dev) = self.device2() else { return };
         const N: usize = 32;
         let total = 7.0 / speed;
         let h = total / N as f32;
-        let at = |i: usize| to + (from - to) * (-speed * i as f32 * h).exp();
-        let slope = |i: usize| -speed * (from - to) * (-speed * i as f32 * h).exp();
+        let b = vel0 - speed * (to - from);
+        let at = |i: usize| {
+            let t = i as f32 * h;
+            to + (from - to) * (-speed * t).exp() + b * t * (-speed * t).exp()
+        };
+        let slope = |i: usize| {
+            let t = i as f32 * h;
+            let e = (-speed * t).exp();
+            -speed * (from - to) * e + b * e * (1.0 - speed * t)
+        };
         let run = || -> Result<()> {
             unsafe {
                 let anim = dev.CreateAnimation()?;

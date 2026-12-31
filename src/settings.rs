@@ -208,7 +208,7 @@ impl Settings {
         s.side_w = s.side_w.clamp(190.0, 900.0);
         s.search_fields = s.search_fields.clamp(1, 20);
         s.fav_size = s.fav_size.clamp(36.0, 160.0);
-        s.fav_hide_delay = s.fav_hide_delay.clamp(0.2, 5.0);
+        s.fav_hide_delay = s.fav_hide_delay.clamp(0.01, 5.0);
         s.card_opacity = s.card_opacity.clamp(0.3, 1.0);
         let g = &mut s.glass;
         g.opacity = g.opacity.clamp(0.0, 0.95);

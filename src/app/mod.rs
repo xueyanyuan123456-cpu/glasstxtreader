@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 7;
+pub const BUILD: u32 = 8;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -241,6 +241,8 @@ pub struct App {
     pub fav_entry_surface: Option<Surface>,
     /// Native-scroll thumb, animated by DWM with the scroll layer.
     pub thumb_surface: Option<Surface>,
+    /// Thumb content key (w, h, ink): presented only on change.
+    pub thumb_key: (u32, u32, u32),
     pub dirty_fav: bool,
     pub dirty_fav_entry: bool,
     pub dirty_fav_panel: bool,
@@ -324,6 +326,11 @@ pub struct App {
     pub fav_pending: Option<motion::FavMotion>,
     /// Running star/pin transition (player 114), if any.
     pub fav_anim: Option<motion::FavAnim>,
+    /// Live bubble radius of the resident glass layer (0 = resting).
+    pub fav_bubble_r: f32,
+    pub fav_bubble_from: f32,
+    /// Star layer content key (side, theme): redrawn only on change.
+    pub fav_star_key: (u32, u32),
     /// Scroll surfaces already forced hidden (ghost guard), per pane.
     pub panes_hidden: [bool; 4],
     /// Mouse inside the wake sense zone (button + 24pt): visibility only.
@@ -388,6 +395,7 @@ impl App {
             fav_panel_surface: None,
             fav_entry_surface: None,
             thumb_surface: None,
+            thumb_key: (0, 0, 0),
             dirty_fav: true,
             dirty_fav_entry: true,
             dirty_fav_panel: false,
@@ -461,6 +469,9 @@ impl App {
             fav_anim_until: None,
             fav_pending: None,
             fav_anim: None,
+            fav_bubble_r: 0.0,
+            fav_bubble_from: 0.0,
+            fav_star_key: (0, 0),
             panes_hidden: [true; 4],
             fav_wake: false,
             fav_hover: false,
@@ -1061,7 +1072,7 @@ impl App {
             10 => ("阻尼(越小越弹)", a.damping, 0.4, 1.0, 0.01),
             11 => ("滚动跟手速度", a.scroll_speed, 6.0, 60.0, 1.0),
             13 => ("正文卡片不透明度", self.settings.card_opacity, 0.3, 1.0, 0.02),
-            14 => ("收藏按钮消隐延迟 秒", self.settings.fav_hide_delay, 0.2, 5.0, 0.1),
+            14 => ("收藏按钮消隐延迟 秒", self.settings.fav_hide_delay, 0.01, 5.0, 0.01),
             _ => ("正文宽度(字)", self.settings.text_width, 0.0, 90.0, 2.0),
         };
         let text = if i == 12 && value < 1.0 {
@@ -1187,6 +1198,7 @@ impl App {
             || self.menu.as_ref().is_some_and(|m| !m.motion.settled())
             || self.fav_panel.as_ref().is_some_and(|p| !p.motion.settled())
             || self.fav_anim.as_ref().is_some_and(|a| a.bubble)
+            || (self.fav_anim.is_some() && self.fav_bubble_r > 0.0)
             || (self.fav_entry_target() - self.fav_entry).abs() > 0.003
     }
 
