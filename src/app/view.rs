@@ -253,14 +253,16 @@ impl App {
         body.push(pill(Id::ResetLook, Rect::new(pad, y, inner, bh), "恢复玻璃与动画默认值", false));
         y += bh;
         let content = y + pad;
-        let ph = content.min(self.height - m * 2.0);
+        // Below the toolbar, so the window buttons stay reachable.
+        let top = self.main_layout().card.y;
+        let ph = content.min(self.height - top - m);
         let max_scroll = (content - ph).max(0.0);
         let off = self.settings_scroll.min(max_scroll);
         for wg in &mut body {
             wg.r.y -= off;
         }
         fixed.extend(body);
-        let rect = Rect::new(self.width - w - m, (self.height - ph) / 2.0, w, ph);
+        let rect = Rect::new(self.width - w - m, top, w, ph);
         Panel { rect, widgets: fixed, body: Rect::new(0.0, head, w, ph - head - self.s(4.0)), max_scroll }
     }
 
