@@ -919,7 +919,10 @@ impl App {
         let layer = self.gfx.gpu.layer(p.body.w as u32, height as u32).ok()?;
         self.gfx.paint(&layer, || {
             self.gfx.clip(Rect::new(0.0, 0.0, p.body.w, height));
-            for w in p.widgets.iter().filter(|w| w.r.y + w.r.h > p.body.y) {
+            // Body widgets by fixed header count (build 17), same as
+            // panel_layer: position filtering let scrolled body rows
+            // count as header content and paint over the title.
+            for w in p.widgets.iter().skip(p.head) {
                 let local = Widget {
                     id: w.id,
                     r: Rect::new(w.r.x - p.body.x, w.r.y - p.body.y - top, w.r.w, w.r.h),
@@ -1156,15 +1159,26 @@ impl App {
         let bubbling = self.fav_anim.as_ref().is_some_and(|a| a.bubble)
             || (self.fav_anim.is_some() && self.fav_bubble_r > 0.0);
         let Some((layer, region)) = self.fav_layer() else { return };
+        let a = self.settings.anim;
+        let rise = self.s(14.0);
+        let locked = self.fav_locked();
+        let visible = self.fav_visible;
+        // Landing frame (build 17): stage the box at the button's
+        // exact resting spot and the star layers (staged above)
+        // before swapping the glass content, then commit once, so
+        // position + content + stars land together with no
+        // intermediate frame at the morph region.
+        let staged = pending.is_none() && !locked;
+        if staged {
+            if let Some(v) = &self.fav_box {
+                self.gfx.fav_box_set(v, region.x, region.y, if visible { 1.0 } else { 0.0 });
+            }
+        }
         if !bubbling {
             if let Some(s) = &mut self.fav_surface {
                 self.device_lost |= !self.gfx.present(s, &layer);
             }
         }
-        let a = self.settings.anim;
-        let rise = self.s(14.0);
-        let locked = self.fav_locked();
-        let visible = self.fav_visible;
         if let Some(v) = &self.fav_box {
             match pending {
                 Some(super::motion::FavMotion::Show) => {
@@ -1174,8 +1188,8 @@ impl App {
                     self.gfx.fav_box_animate(v, region.x, region.y, region.w, false, rise, &a);
                 }
                 None => {
-                    if !locked {
-                        self.gfx.fav_box_place(v, region.x, region.y, if visible { 1.0 } else { 0.0 });
+                    if staged {
+                        self.gfx.commit();
                     }
                 }
             }
@@ -1372,16 +1386,22 @@ impl App {
             // The star content layers fade out in the same commit;
             // the star itself rides the morph icon crossfade.
             let region = self.fav_panel.as_ref().map(|p| p.region).unwrap_or_default();
-            if let Some(s) = &mut self.fav_surface {
-                self.device_lost |= !self.gfx.present(s, &layer);
+            // Stage box + surface + stars first, swap content, then
+            // one commit (build 17): opening must not show the morph
+            // picture at the button box spot for a frame either.
+            if let Some(s) = &self.fav_surface {
                 self.gfx.set(s, 0.0, 0.0, 1.0);
             }
             for surf in self.fav_star_surfaces.iter().flatten() {
                 self.gfx.layer_reset(surf, 0.0, 0.0, 0.0);
             }
             if let Some(v) = &self.fav_box {
-                self.gfx.fav_box_place(v, region.x, region.y, 1.0);
+                self.gfx.fav_box_set(v, region.x, region.y, 1.0);
             }
+            if let Some(s) = &mut self.fav_surface {
+                self.device_lost |= !self.gfx.present(s, &layer);
+            }
+            self.gfx.commit();
             return;
         }
         if let Some(s) = &mut self.fav_panel_surface {

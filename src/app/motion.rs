@@ -1180,10 +1180,15 @@ impl App {
         let from_button = self.fav_panel.as_ref().is_some_and(|p| p.from_button);
         if self.fav_panel.take().is_some() {
             if from_button && !self.fav_open {
-                // Morph landed back on the button: the same glass
-                // surface repaints as the resting button in the
-                // same commit (draw_fav), no layer hand-off.
+                // Morph landed back on the button (build 17): repaint
+                // the resting button synchronously in this same turn
+                // instead of dirty-flagging it for the next render,
+                // which left one frame with the box still parked at
+                // the morph region. draw_fav stages box + stars,
+                // swaps content, commits once. dirty_fav stays set
+                // so the following render re-asserts the same state.
                 self.dirty_fav = true;
+                self.draw_fav();
             } else if let Some(s) = &self.fav_panel_surface {
                 self.gfx.place(s, 0.0, 0.0, 0.0);
             }

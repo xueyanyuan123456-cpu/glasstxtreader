@@ -560,8 +560,12 @@ impl Gfx {
         let _ = run();
     }
 
-    /// Static container placement; clears any show/hide animation.
-    pub fn fav_box_place(&self, v: &IDCompositionVisual2, x: f32, y: f32, opacity: f32) {
+    /// Static container placement staged without committing, so the
+    /// caller can swap the child surface content first and land
+    /// position + content + star layers in one commit (build 17:
+    /// presenting the resting button while the box still sat at the
+    /// morph region showed one misplaced frame on close).
+    pub fn fav_box_set(&self, v: &IDCompositionVisual2, x: f32, y: f32, opacity: f32) {
         unsafe {
             let _ = v.SetOffsetX2(x);
             let _ = v.SetOffsetY2(y);
@@ -570,6 +574,11 @@ impl Gfx {
                 let _ = v3.SetOpacity2(opacity);
             }
         }
+    }
+
+    /// Static container placement; clears any show/hide animation.
+    pub fn fav_box_place(&self, v: &IDCompositionVisual2, x: f32, y: f32, opacity: f32) {
+        self.fav_box_set(v, x, y, opacity);
         self.commit();
     }
 
