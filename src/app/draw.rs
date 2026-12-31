@@ -191,83 +191,112 @@ impl App {
         }
     }
 
-    /// Player menu hover glass (build-new 107/108): one true
-    /// glass block, same shader/params as the panels, sliding
-    /// between rows in 0.16s ease-out and fading at the edges.
-    /// DComp keyframes only; the main scene is never repainted
-    /// for hover. Content redraws only on size/theme/glass change.
+    /// Player menu hover glass, true sampling (build 14): the
+    /// block is ticker-driven and its glass layer is redrawn every
+    /// vsync at the live rect, resampling the backdrop behind it
+    /// (player moving-glass), never a baked sticker translated by
+    /// keyframes. Only the small block layer repaints.
     pub fn sync_hover_glass(&mut self) {
         let target = self.hover_glass_target();
         let (to, radius) = match target {
             Some((r, rad)) => (Some(r), rad),
-            None => (None, 0.0),
+            None => (None, self.hover_radius),
         };
-        if to == self.hover_to {
+        if to == self.hover_to && (to.is_none() || radius == self.hover_radius) {
             return;
         }
-        let from = self.hover_to;
         self.hover_to = to;
-        let Some(mut surf) = self.hover_surface.take() else { return };
-        let s = &mut surf;
-        let a = self.settings.anim;
-        match to {
-            None => {
-                if a.enabled {
-                    self.gfx.keys_opacity(s, &[(0.0, 1.0), (0.16, 0.0)]);
-                    self.gfx.commit();
-                } else {
-                    self.gfx.set_opacity(s, 0.0);
-                    self.gfx.commit();
-                }
-            }
-            Some(r) => {
-                let g = self.settings.glass;
-                let key = (r.w as u32, r.h as u32, self.theme().ink,
-                    g.opacity.to_bits() ^ g.frost.to_bits().rotate_left(7) ^ radius.to_bits().rotate_left(13));
-                if key != self.hover_key && self.layers.is_some() {
-                    self.hover_key = key;
-                    if let Some(l) = &self.layers {
-                        if let Ok(layer) = self.gfx.gpu.layer(r.w as u32, r.h as u32) {
-                            self.gfx.glass(&layer, &l.scene_back, r, radius / self.scale, &g, self.theme(), true, (self.width, self.height));
-                            let t = self.theme();
-                            self.gfx.over(&layer, || {
-                                // Player hl_fill/hl_stroke defaults.
-                                self.gfx.fill(Rect::new(0.0, 0.0, r.w, r.h), radius, rgb(0xFFFFFF, 0.02));
-                                self.gfx.stroke(Rect::new(0.6, 0.6, r.w - 1.2, r.h - 1.2),
-                                    (radius - 0.6).max(0.0),
-                                    rgb(0xFFFFFF, if t.dark { 0.55 } else { 0.85 }));
-                            });
-                            self.device_lost |= !self.gfx.present(s, &layer);
-                        }
-                    }
-                }
-                if !a.enabled {
-                    self.gfx.place(s, r.x, r.y, 1.0);
-                    self.hover_surface = Some(surf);
-                    return;
-                }
-                match from {
-                    Some(f) => {
-                        self.gfx.set(s, f.x, f.y, 1.0);
-                        self.gfx.keys_offset_x(s, &[(0.0, f.x), (0.16, r.x)]);
-                        self.gfx.keys_offset_y(s, &[(0.0, f.y), (0.16, r.y)]);
-                        self.gfx.keys_scale_xy(s, 0.0, 0.0,
-                            &[(0.0, f.w / r.w), (0.16, 1.0)],
-                            &[(0.0, f.h / r.h), (0.16, 1.0)]);
-                        self.gfx.keys_opacity(s, &[(0.0, 1.0), (0.16, 1.0)]);
-                    }
-                    None => {
-                        self.gfx.set(s, r.x, r.y, 0.0);
-                        self.gfx.keys_offset_x(s, &[(0.0, r.x), (0.16, r.x)]);
-                        self.gfx.keys_offset_y(s, &[(0.0, r.y), (0.16, r.y)]);
-                        self.gfx.keys_scale_xy(s, 0.0, 0.0, &[(0.0, 1.0), (0.16, 1.0)], &[(0.0, 1.0), (0.16, 1.0)]);
-                        self.gfx.keys_opacity(s, &[(0.0, 0.0), (0.16, 1.0)]);
-                    }
-                }
-                self.gfx.commit();
-            }
+        self.hover_radius = radius;
+        if !self.settings.anim.enabled {
+            self.hover_cur = to;
+            self.hover_alpha = if to.is_some() { 1.0 } else { 0.0 };
+            self.draw_hover_glass();
+            return;
         }
-        self.hover_surface = Some(surf);
+        if self.hover_cur.is_none() {
+            // First appearance: fade in at the target, no slide
+            // from a stale position.
+            self.hover_cur = to;
+            self.hover_alpha = 0.0;
+        }
+        self.sync_ticker();
+    }
+
+    pub fn hover_moving(&self) -> bool {
+        if !self.settings.anim.enabled {
+            return false;
+        }
+        match (self.hover_cur, self.hover_to) {
+            (Some(c), Some(t)) => {
+                (c.x - t.x).abs() > 0.5 || (c.y - t.y).abs() > 0.5
+                    || (c.w - t.w).abs() > 0.5 || (c.h - t.h).abs() > 0.5
+                    || self.hover_alpha < 0.99
+            }
+            (Some(_), None) => self.hover_alpha > 0.01,
+            _ => false,
+        }
+    }
+
+    pub fn step_hover(&mut self, dt: f32) {
+        if !self.hover_moving() {
+            return;
+        }
+        // ~0.16s ease-out feel, retargetable every frame.
+        let k = 1.0 - (-dt * 26.0).exp();
+        match (self.hover_cur, self.hover_to) {
+            (Some(c), Some(t)) => {
+                let lerp = |a: f32, b: f32| a + (b - a) * k;
+                let mut n = Rect::new(lerp(c.x, t.x), lerp(c.y, t.y), lerp(c.w, t.w), lerp(c.h, t.h));
+                if (n.x - t.x).abs() <= 0.5 && (n.y - t.y).abs() <= 0.5
+                    && (n.w - t.w).abs() <= 0.5 && (n.h - t.h).abs() <= 0.5 {
+                    n = t;
+                }
+                self.hover_cur = Some(n);
+                self.hover_alpha = (self.hover_alpha + (1.0 - self.hover_alpha) * k).min(1.0);
+                if n == t && self.hover_alpha > 0.99 {
+                    self.hover_alpha = 1.0;
+                }
+            }
+            (Some(_), None) => {
+                self.hover_alpha *= 1.0 - k;
+                if self.hover_alpha <= 0.01 {
+                    self.hover_alpha = 0.0;
+                    self.hover_cur = None;
+                }
+            }
+            _ => return,
+        }
+        self.draw_hover_glass();
+    }
+
+    fn draw_hover_glass(&mut self) {
+        let (Some(r), true) = (self.hover_cur, self.hover_alpha > 0.0) else {
+            if let Some(s) = &self.hover_surface {
+                self.gfx.place(s, 0.0, 0.0, 0.0);
+            }
+            return;
+        };
+        let radius = self.hover_radius;
+        let (w, h) = ((r.w as u32).max(2), (r.h as u32).max(2));
+        if self.hover_layer.as_ref().is_none_or(|l| l.w != w || l.h != h) {
+            self.hover_layer = self.gfx.gpu.layer(w, h).ok();
+        }
+        let (Some(layer), Some(l)) = (self.hover_layer.clone(), self.layers.as_ref()) else { return };
+        let g = self.settings.glass;
+        // Resample the backdrop at the live rect every frame.
+        self.gfx.glass(&layer, &l.scene_back, r, radius / self.scale, &g, self.theme(), true, (self.width, self.height));
+        let t = self.theme();
+        self.gfx.over(&layer, || {
+            // Player hl_fill/hl_stroke defaults.
+            self.gfx.fill(Rect::new(0.0, 0.0, r.w, r.h), radius, rgb(0xFFFFFF, 0.02));
+            self.gfx.stroke(Rect::new(0.6, 0.6, r.w - 1.2, r.h - 1.2),
+                (radius - 0.6).max(0.0),
+                rgb(0xFFFFFF, if t.dark { 0.55 } else { 0.85 }));
+        });
+        if let Some(s) = &mut self.hover_surface {
+            self.device_lost |= !self.gfx.present(s, &layer);
+            self.gfx.place(s, r.x, r.y, self.hover_alpha);
+        }
     }
 
     fn draw_scene(&self, l: &Layers) {
@@ -588,6 +617,7 @@ impl App {
 
     fn show_panel(&mut self, settings: bool, animate: Option<()>) {
         let p = if settings { self.settings_panel() } else { self.search_panel() };
+        self.present_panel_header(settings, &p);
         let Some(layer) = self.panel_layer(&p) else { return };
         let slot = if settings { &mut self.settings_surface } else { &mut self.search_surface };
         if let Some(s) = slot {
@@ -599,6 +629,28 @@ impl App {
                 // an animation that may still be running.
                 self.gfx.move_to(s, p.rect.x, p.rect.y);
             }
+        }
+    }
+
+    /// Header strip (glass + title + close) on its own surface
+    /// stacked above the native-scroll container, so scrolling
+    /// body content can never paint over the title (build 14).
+    fn present_panel_header(&mut self, settings: bool, p: &Panel) {
+        let Some(l) = self.layers.as_ref() else { return };
+        let hh = p.body.y.max(2.0);
+        let Some(layer) = self.gfx.gpu.layer(p.rect.w as u32, hh as u32).ok() else { return };
+        let g = self.settings.glass;
+        let strip = Rect::new(p.rect.x, p.rect.y, p.rect.w, hh);
+        self.gfx.glass(&layer, &l.scene_back, strip, g.radius, &g, self.theme(), true, (self.width, self.height));
+        self.gfx.over(&layer, || {
+            for w in p.widgets.iter().filter(|w| w.r.y + w.r.h <= p.body.y) {
+                self.draw_widget(w, settings);
+            }
+        });
+        let slot = if settings { &mut self.settings_header_surface } else { &mut self.search_header_surface };
+        if let Some(s) = slot {
+            self.device_lost |= !self.gfx.present(s, &layer);
+            self.gfx.place(s, p.rect.x, p.rect.y, 1.0);
         }
     }
 
@@ -921,7 +973,9 @@ impl App {
                     self.gfx.fav_box_animate(v, region.x, region.y, region.w, false, rise, &a);
                 }
                 None => {
-                    if !locked {
+                    let yielded = self.fav_open
+                        && self.fav_panel.as_ref().is_some_and(|p| p.from_button);
+                    if !locked && !yielded {
                         self.gfx.fav_box_place(v, region.x, region.y, if visible { 1.0 } else { 0.0 });
                     }
                 }
@@ -929,16 +983,37 @@ impl App {
         }
     }
 
-    /// Favorites page rect when grown from the button: anchored
-    /// at the button corner, clamped inside the window.
+    /// Favorites page rect when grown from the button: beside
+    /// the button toward the window inside, never covering it
+    /// (build 14; the button yields outward and fades).
     pub fn fav_button_target(&self) -> Rect {
         let btn = self.fav_rect();
         let m = self.s(12.0);
+        let gap = self.s(14.0);
         let w = self.s(380.0).min((self.width - m * 2.0).max(self.s(200.0)));
         let h = self.s(540.0).min((self.height - m * 2.0).max(self.s(240.0)));
-        let x = (btn.x + btn.w - w).clamp(m, (self.width - w - m).max(m));
+        let x = if btn.x + btn.w / 2.0 > self.width / 2.0 {
+            btn.x - gap - w
+        } else {
+            btn.x + btn.w + gap
+        };
+        let x = x.clamp(m, (self.width - w - m).max(m));
         let y = (btn.y + btn.h - h).clamp(m, (self.height - h - m).max(m));
         Rect::new(x.round(), y.round(), w.round(), h.round())
+    }
+
+    /// Sideways yield offset for the button while its page is
+    /// open: away from the page, clamped inside the window.
+    pub fn fav_yield_dx(&self) -> f32 {
+        let btn = self.fav_rect();
+        let target = self.fav_button_target();
+        let shift = btn.w * 0.9;
+        if target.x + target.w <= btn.x {
+            // Page on the left: button yields right.
+            shift.min((self.width - (btn.x + btn.w)).max(0.0))
+        } else {
+            -shift.min(btn.x.max(0.0))
+        }
     }
 
     pub fn paint_fav_icon(&self) {

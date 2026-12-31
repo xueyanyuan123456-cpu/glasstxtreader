@@ -56,7 +56,7 @@ impl App {
         self.dirty_fav_panel = false;
         self.dirty_menu = false;
         self.layers = None;
-        for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface, &mut self.fav_surface, &mut self.fav_panel_surface, &mut self.fav_entry_surface, &mut self.thumb_surface, &mut self.hover_surface] {
+        for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface, &mut self.fav_surface, &mut self.fav_panel_surface, &mut self.fav_entry_surface, &mut self.thumb_surface, &mut self.hover_surface, &mut self.search_header_surface, &mut self.settings_header_surface] {
             *s = None;
         }
         self.fav_box = None;
@@ -120,12 +120,16 @@ impl App {
         if let Some(b) = &self.panes.settings_box {
             self.panes.settings = [self.gfx.surface_in(b), self.gfx.surface_in(b)];
         }
+        self.search_header_surface = self.gfx.surface(2, 2);
+        self.settings_header_surface = self.gfx.surface(2, 2);
         self.thumb_surface = self.gfx.surface(2, 2);
         self.menu_surface = self.gfx.surface(2, 2);
         self.toast_surface = self.gfx.surface(2, 2);
         self.hover_surface = self.gfx.surface(2, 2);
         self.hover_to = None;
-        self.hover_key = (0, 0, 0, 0);
+        self.hover_cur = None;
+        self.hover_alpha = 0.0;
+        self.hover_layer = None;
         self.dirty_fav = true;
         self.dirty_fav_entry = true;
         self.fav_sync();

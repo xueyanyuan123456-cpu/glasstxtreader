@@ -75,6 +75,9 @@ pub struct Gfx {
     /// which reopens the font files.
     layouts: RefCell<HashMap<(String, Style, u32, u32), IDWriteTextLayout>>,
     pub scale: f32,
+    /// Rectangle clips kept alive: dropping the clip object after
+    /// SetClip let the native-scroll body leak over panel headers.
+    clips: RefCell<Vec<windows::Win32::Graphics::DirectComposition::IDCompositionRectangleClip>>,
 }
 
 impl Gfx {
@@ -104,6 +107,7 @@ impl Gfx {
             brushes: Default::default(),
             layouts: Default::default(),
             scale,
+            clips: Default::default(),
         })
     }
 
@@ -326,7 +330,16 @@ impl Gfx {
                 let _ = clip.SetTop2(0.0);
                 let _ = clip.SetRight2(r.w);
                 let _ = clip.SetBottom2(r.h);
-                v.SetClip(&clip).ok()
+                v.SetClip(&clip).ok()?;
+                // Keep the clip object alive (player holds its clip
+                // in the Panel struct); a dropped clip stopped
+                // clipping and body content painted over headers.
+                let mut clips = self.clips.borrow_mut();
+                clips.push(clip);
+                if clips.len() > 64 {
+                    clips.drain(..32);
+                }
+                Some(())
             });
             if clipped.is_none() {
                 let _ = v.SetClip2(&D2D_RECT_F { left: 0.0, top: 0.0, right: r.w, bottom: r.h });
@@ -556,6 +569,29 @@ impl Gfx {
             }
         }
         self.commit();
+    }
+
+    /// Favorite button yields beside its favorites page: slide
+    /// sideways away from the page and fade out (or slide back in).
+    pub fn fav_box_yield(&self, v: &IDCompositionVisual2, x: f32, y: f32, dx: f32, out: bool, a: &Anim) {
+        let Some(dev) = self.device2() else { return };
+        let run = || -> Result<()> {
+            unsafe {
+                v.SetTransform(None::<&IDCompositionTransform>)?;
+                if !a.enabled {
+                    v.SetOffsetX2(x + if out { dx } else { 0.0 })?;
+                    v.SetOffsetY2(y)?;
+                    v.cast::<IDCompositionVisual3>()?.SetOpacity2(if out { 0.0 } else { 1.0 })?;
+                    return dev.Commit();
+                }
+                let (x0, x1, o0, o1) = if out { (x, x + dx, 1.0, 0.0) } else { (x + dx, x, 0.0, 1.0) };
+                v.SetOffsetX(&self.spring(x0, x1, a.duration, a.damping)?)?;
+                v.SetOffsetY2(y)?;
+                v.cast::<IDCompositionVisual3>()?.SetOpacity(&self.spring(o0, o1, a.duration, 1.0)?)?;
+                dev.Commit()
+            }
+        };
+        let _ = run();
     }
 
     /// Static position and opacity without committing (for atomic swaps).

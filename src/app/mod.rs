@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 13;
+pub const BUILD: u32 = 14;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -236,7 +236,16 @@ pub struct App {
     /// Liquid-glass hover block (player menu hover), one layer.
     pub hover_surface: Option<Surface>,
     pub hover_to: Option<crate::glass::spring::Rect>,
-    pub hover_key: (u32, u32, u32, u32),
+    /// Current hover block rect/radius/alpha, ticker-driven so the
+    /// glass resamples the backdrop at its live position (build 14).
+    pub hover_cur: Option<crate::glass::spring::Rect>,
+    pub hover_radius: f32,
+    pub hover_alpha: f32,
+    pub hover_layer: Option<Layer>,
+    /// Panel header strips above the native-scroll containers:
+    /// scrolling body content can never paint over the title.
+    pub search_header_surface: Option<Surface>,
+    pub settings_header_surface: Option<Surface>,
     pub fav_surface: Option<Surface>,
     /// Parent visual of the favorite button + its three star layers;
     /// show/hide animates this, star/pin animates the children.
@@ -404,7 +413,12 @@ impl App {
             toast_surface: None,
             hover_surface: None,
             hover_to: None,
-            hover_key: (0, 0, 0, 0),
+            hover_cur: None,
+            hover_radius: 0.0,
+            hover_alpha: 0.0,
+            hover_layer: None,
+            search_header_surface: None,
+            settings_header_surface: None,
             fav_surface: None,
             fav_box: None,
             fav_star_surfaces: [None, None, None],
@@ -652,7 +666,10 @@ impl App {
     pub fn open_file(&mut self, idx: usize, want: Want) {
         let Some(path) = self.paths_list.get(idx).cloned() else { return };
         self.save_line_pos();
-        if self.search_open && self.settings.search_all_files && !self.terms.is_empty() && path != self.current_path {
+        // Build 14: every file switch shows the capsule (click,
+        // prev/next, favorites, search jump); same file and the
+        // initial auto-open do not.
+        if path != self.current_path && !self.current_path.as_os_str().is_empty() {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             self.show_toast(name);
         }
@@ -1172,6 +1189,9 @@ impl App {
 
     /// Hide but keep terms, hits and highlights.
     pub fn collapse_search(&mut self) {
+        if let Some(s) = &self.search_header_surface {
+            self.gfx.place(s, 0.0, 0.0, 0.0);
+        }
         if !self.search_open {
             return;
         }
@@ -1208,6 +1228,9 @@ impl App {
             return;
         }
         self.settings_open = false;
+        if let Some(s) = &self.settings_header_surface {
+            self.gfx.place(s, 0.0, 0.0, 0.0);
+        }
         if let Some(s) = &self.settings_surface {
             self.gfx.fade(s, &[(0.0, 1.0), (0.14, 0.0)]);
         }
@@ -1224,6 +1247,7 @@ impl App {
             || self.fav_anim.as_ref().is_some_and(|a| a.bubble)
             || (self.fav_anim.is_some() && self.fav_bubble_r > 0.0)
             || (self.fav_entry_target() - self.fav_entry).abs() > 0.003
+            || self.hover_moving()
     }
 
     /// Run the frame ticker only while something is moving.
@@ -1266,6 +1290,7 @@ impl App {
         }
         self.step_menu(dt);
         self.step_fav(dt);
+        self.step_hover(dt);
     }
 }
 
