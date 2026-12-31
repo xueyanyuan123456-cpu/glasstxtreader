@@ -163,7 +163,10 @@ pub struct NativeScroll {
 impl NativeScroll {
     /// Position and velocity of the ease curve right now.
     fn pos_vel(&self) -> (f32, f32) {
-        let t = self.start.elapsed().as_secs_f32();
+        self.pos_vel_at(self.start.elapsed().as_secs_f32())
+    }
+
+    fn pos_vel_at(&self, t: f32) -> (f32, f32) {
         let s = self.speed;
         let e = (-s * t).exp();
         let b = self.vel0 - s * (self.to - self.from);
@@ -433,7 +436,7 @@ impl App {
         let speed = self.settings.anim.scroll_speed;
         let key = self.scroll_key(pane);
         // Where the picture is right now, its velocity, and its target.
-        let (from, vel, target) = match &self.nscroll {
+        let (mut from, mut vel, target) = match &self.nscroll {
             Some(s) => {
                 let (pos, vel) = s.pos_vel();
                 (pos, vel, s.to)
@@ -447,11 +450,12 @@ impl App {
         if (to - target).abs() < 0.5 && self.nscroll.is_none() {
             return true; // at the edge; nothing to do
         }
-        // Tall cached layer: cover the view plus two views above
-        // and below (build 9, was one), so slow long scrolls stay
-        // inside the cache instead of swapping layers mid-flight.
-        let layer_h = (view.h * 5.0).min(max + view.h).max(view.h);
-        let want_top = (to.min(from) - view.h * 2.0).clamp(0.0, (max + view.h - layer_h).max(0.0));
+        // Tall cached layer: cover the view plus three views above
+        // and below (build 10, was two in build 9), so slow long
+        // scrolls stay inside the cache instead of swapping layers
+        // mid-flight; a swap is the visible teleport at low speed.
+        let layer_h = (view.h * 7.0).min(max + view.h).max(view.h);
+        let want_top = (to.min(from) - view.h * 3.0).clamp(0.0, (max + view.h - layer_h).max(0.0));
         let reuse = self.nscroll.as_ref().is_some_and(|s| {
             s.key == key && s.view == view
                 && to >= s.layer_top && to + view.h <= s.layer_top + s.layer_h
@@ -464,7 +468,7 @@ impl App {
         } else {
             let top = want_top.floor();
             let height = layer_h.ceil() + 2.0;
-            if height > view.h * 5.0 + 4.0 {
+            if height > view.h * 7.0 + 4.0 {
                 return false;
             }
             let layer = match pane {
@@ -487,10 +491,21 @@ impl App {
             self.device_lost |= !self.gfx.present(show, &layer);
             self.gfx.set_container(&boxv, view);
             self.panes_hidden[pane as usize] = false;
-            self.gfx.set(show, 0.0, top - from, 1.0);
+            // Pixel-aligned swap offset (build 10): the incoming
+            // layer lands exactly on the outgoing picture's grid.
+            self.gfx.set(show, 0.0, (top - from).round(), 1.0);
             self.gfx.set_opacity(hide, 0.0);
             (back, top, height)
         };
+        // Build 10: layer preparation above took time while the old
+        // animation kept moving on the compositor. Re-sample the
+        // old curve at this instant so the new ease starts where
+        // the picture actually is, not where it was at the notch.
+        if let Some(s) = &self.nscroll {
+            let (pos, v) = s.pos_vel();
+            from = pos;
+            vel = v;
+        }
         // Retarget the compositor animation with continuous velocity.
         // Offset space: layer_top - pos, so velocity flips sign.
         {
@@ -529,6 +544,13 @@ impl App {
             self.render();
         }
         self.gfx.commit();
+        // Build 10: the animation zero is the commit instant, when
+        // the compositor takes the curve, not when the notch was
+        // handled (the first notch redraws the main scene first).
+        // Retarget sampling and the formula now share one clock.
+        if let Some(s) = &mut self.nscroll {
+            s.start = std::time::Instant::now();
+        }
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_SCROLL, (7000.0 / speed) as u32 + 30, None);
         }
@@ -640,7 +662,7 @@ impl App {
         let dist = (to - from).abs().max(1.0);
         let thumb_vel = vel * travel / dist;
         if let Some(s) = &self.thumb_surface {
-            self.gfx.set(s, x, y_from, 1.0);
+            self.gfx.set(s, x, y_from.round(), 1.0);
             self.gfx.ease_y_v(s, y_from, y_to, thumb_vel, speed);
         }
     }

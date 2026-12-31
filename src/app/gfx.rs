@@ -361,25 +361,31 @@ impl Gfx {
         // the target and come back (visible artifact at low speed).
         let vel0 = vel0.clamp(-speed * (to - from).abs() * 1.5, speed * (to - from).abs() * 1.5);
         let b = vel0 - speed * (to - from);
-        let at = |i: usize| {
+        // Build 10: key values snapped to physical pixels. At low
+        // speed the layer moves under a pixel per frame and a
+        // fractional offset makes DWM resample the text every
+        // frame, which reads as teleporting glyphs. Slopes come
+        // from the snapped values so segments cannot overshoot.
+        let vals: Vec<f32> = (0..=n).map(|i| {
             let t = i as f32 * h;
-            to + (from - to) * (-speed * t).exp() + b * t * (-speed * t).exp()
-        };
+            (to + (from - to) * (-speed * t).exp() + b * t * (-speed * t).exp()).round()
+        }).collect();
         let slope = |i: usize| {
-            let t = i as f32 * h;
-            let e = (-speed * t).exp();
-            -speed * (from - to) * e + b * e * (1.0 - speed * t)
+            let lo = vals[i.saturating_sub(1)];
+            let hi = vals[(i + 1).min(n)];
+            let span = if i == 0 || i == n { h } else { 2.0 * h };
+            (hi - lo) / span
         };
         let run = || -> Result<()> {
             unsafe {
                 let anim = dev.CreateAnimation()?;
                 for i in 0..n {
-                    let (p0, p1, m0, m1) = (at(i), at(i + 1), slope(i), slope(i + 1));
+                    let (p0, p1, m0, m1) = (vals[i], vals[i + 1], slope(i), slope(i + 1));
                     let c2 = 3.0 * (p1 - p0) / (h * h) - (2.0 * m0 + m1) / h;
                     let c3 = 2.0 * (p0 - p1) / (h * h * h) + (m0 + m1) / (h * h);
                     anim.AddCubic((i as f32 * h) as f64, p0, m0, c2, c3)?;
                 }
-                anim.End(total as f64, to)?;
+                anim.End(total as f64, to.round())?;
                 s.visual.SetOffsetY(&anim)
             }
         };
