@@ -64,11 +64,12 @@ impl App {
 
     pub fn render(&mut self) {
         self.check_scroll();
+        self.hide_stale_scroll_surfaces();
         if self.width < 2.0 || self.height < 2.0 {
             return;
         }
         let overlays = self.dirty_search || self.dirty_settings;
-        if !self.dirty_main && !overlays && !self.dirty_chrome {
+        if !self.dirty_main && !overlays && !self.dirty_chrome && !self.dirty_fav {
             return;
         }
         let stale = self.layers.as_ref().is_none_or(|l| l.scene.w != self.width as u32 || l.scene.h != self.height as u32);
@@ -531,6 +532,7 @@ impl App {
     }
 
     /// Favorite button layer: glass circle (settings.glass) + star.
+    /// Drawn once at full size; DComp animates scale/opacity/offset.
     pub fn fav_layer(&self) -> Option<(crate::glass::renderer::Layer, Rect)> {
         let l = self.layers.as_ref()?;
         let btn = self.fav_rect();
@@ -539,23 +541,9 @@ impl App {
         let layer = self.cached_layer(3, region.w, region.h)?;
         let g = self.settings.glass;
         let t = self.theme();
-        // Appear/disappear: springy scale + rise (apple-style), driven by
-        // fav_show; toggle/pin add a bubble pulse on top.
-        let show = self.fav_show.clamp(0.0, 1.0);
-        let mut scale = 0.55 + 0.45 * show;
-        let mut bubble: Option<(f32, f32, bool)> = None; // radius frac, alpha, expanding
-        if let Some(a) = &self.fav_anim {
-            let u = (a.start.elapsed().as_secs_f32() / a.dur).clamp(0.0, 1.0);
-            let spring = crate::glass::spring::step_response(u * self.settings.anim.duration * 2.0, self.settings.anim.duration, self.settings.anim.damping);
-            scale *= 0.86 + 0.14 * spring;
-            bubble = Some(match a.kind {
-                super::motion::FavKind::Toggle(true) | super::motion::FavKind::Pin(true) => (0.2 + 0.75 * u, (1.0 - u) * 0.8, true),
-                _ => (0.95 - 0.75 * u, (1.0 - u) * 0.8, false),
-            });
-        }
-        let d = btn.w * scale;
+        let d = btn.w;
         let cx = region.w / 2.0;
-        let cy = region.h / 2.0 + (1.0 - show) * self.s(14.0);
+        let cy = region.h / 2.0;
         let shape = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
         let opacity = (g.opacity + 0.30).min(0.92);
         let glass = GlassParams {
@@ -568,37 +556,63 @@ impl App {
         };
         let _ = self.gfx.fx.draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Rest);
         self.gfx.over(&layer, || {
-            if let Some((frac, alpha, _)) = bubble {
-                self.gfx.ring(cx, cy, d / 2.0 * frac + self.s(2.0), rgb(0xF5B301, alpha), self.s(2.0));
+            if self.fav_ring {
+                // Bubble ring; the compositor scale pulse expands it.
+                self.gfx.ring(cx, cy, d / 2.0 * 0.92 + self.s(2.0), rgb(0xF5B301, 0.55), self.s(2.0));
             }
             let on = self.fav_is_current();
             let star_r = d * 0.30;
             if on {
-                self.gfx.star(cx, cy, star_r, rgb(0xF5B301, show), true, self.s(1.6));
+                self.gfx.star(cx, cy, star_r, rgb(0xF5B301, 1.0), true, self.s(1.6));
             } else {
-                self.gfx.star(cx, cy, star_r, rgb(t.ink, 0.85 * show), false, self.s(1.8));
+                self.gfx.star(cx, cy, star_r, rgb(t.ink, 0.85), false, self.s(1.8));
             }
             if self.settings.fav_pinned {
                 // Pin dot at the rim.
                 let pr = self.s(3.5);
-                self.gfx.fill(Rect::new(cx + d * 0.30, cy - d * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, show));
+                self.gfx.fill(Rect::new(cx + d * 0.30, cy - d * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
             }
         });
         Some((layer, region))
     }
 
     pub fn draw_fav(&mut self) {
-        if self.fav_show <= 0.003 && self.fav_anim.is_none() {
+        let pending = self.fav_pending.take();
+        if !self.fav_visible && pending.is_none() {
             if let Some(s) = &self.fav_surface {
                 self.gfx.place(s, 0.0, 0.0, 0.0);
             }
             return;
         }
         let Some((layer, region)) = self.fav_layer() else { return };
-        if let Some(s) = &mut self.fav_surface {
+        let a = self.settings.anim;
+        let rise = self.s(14.0);
+        let locked = self.fav_locked();
+        let visible = self.fav_visible;
+        let mut surf = self.fav_surface.take();
+        if let Some(s) = &mut surf {
             self.device_lost |= !self.gfx.present(s, &layer);
-            self.gfx.place(s, region.x, region.y, self.fav_show.clamp(0.0, 1.0));
+            match pending {
+                Some(super::motion::FavMotion::Show) => {
+                    self.gfx.fav_animate(s, region.x, region.y, (0.55, 1.0), (0.0, 1.0), rise, &a);
+                }
+                Some(super::motion::FavMotion::Hide) => {
+                    self.gfx.fav_animate(s, region.x, region.y, (1.0, 0.55), (1.0, 0.0), -rise, &a);
+                }
+                Some(super::motion::FavMotion::Pulse(expanding)) => {
+                    let from = if expanding { 0.82 } else { 1.12 };
+                    self.gfx.fav_animate(s, region.x, region.y, (from, 1.0), (1.0, 1.0), 0.0, &a);
+                }
+                None => {
+                    // Backdrop refresh only; never stomp a running
+                    // compositor animation with a static place.
+                    if !locked {
+                        self.gfx.place(s, region.x, region.y, if visible { 1.0 } else { 0.0 });
+                    }
+                }
+            }
         }
+        self.fav_surface = surf;
     }
 
     pub fn paint_fav_icon(&self) {

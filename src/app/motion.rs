@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 pub const TIMER_PRESS: usize = 5;
 pub const TIMER_NAV: usize = 6;
 pub const TIMER_SCROLL: usize = 7;
+pub const TIMER_FAV: usize = 8;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Pane {
@@ -22,18 +23,13 @@ pub enum Pane {
     Settings,
 }
 
+/// One compositor-run favorite-button animation, consumed by draw_fav.
 #[derive(Clone, Copy, PartialEq)]
-pub enum FavKind {
-    /// Star fills (true) or empties (false), glass bubble pulse.
-    Toggle(bool),
-    /// Pin (true) or unpin (false) ring pulse.
-    Pin(bool),
-}
-
-pub struct FavAnim {
-    pub kind: FavKind,
-    pub start: std::time::Instant,
-    pub dur: f32,
+pub enum FavMotion {
+    Show,
+    Hide,
+    /// Star/pin bubble pulse; true = expanding (favorite/pin on).
+    Pulse(bool),
 }
 
 /// Favorites list morphing out of the sidebar-bottom entry (neck).
@@ -196,6 +192,7 @@ impl App {
         if let [Some(a), Some(b)] = &mut self.panes.list {
             self.device_lost |= !self.gfx.present(a, &layer);
             let _ = unsafe { DwmFlush() };
+            self.panes_hidden[Pane::List as usize] = false;
             self.gfx.set(a, 0.0, 0.0, 1.0);
             self.gfx.set(b, 0.0, 0.0, 0.0);
             self.gfx.commit();
@@ -241,6 +238,7 @@ impl App {
         for s in self.panes.list.iter().flatten() {
             self.gfx.set(s, 0.0, 0.0, 0.0);
         }
+        self.panes_hidden[Pane::List as usize] = true;
         self.gfx.commit();
     }
 
@@ -352,6 +350,7 @@ impl App {
         let _ = unsafe { DwmFlush() };
         self.gfx.set_container(&boxv, view);
         // One commit swaps the pictures, so no frame shows a mismatch.
+        self.panes_hidden[pane as usize] = false;
         self.gfx.set(show, 0.0, top - from, 1.0);
         self.gfx.ease_y(show, top - from, top - to, speed);
         self.gfx.set_opacity(hide, 0.0);
@@ -421,30 +420,109 @@ impl App {
         for surface in pair.iter().flatten() {
             self.gfx.set_opacity(surface, 0.0);
         }
+        self.panes_hidden[s.pane as usize] = true;
         self.gfx.commit();
+    }
+
+    /// Ghost guard: a scroll surface may only be visible while its pane
+    /// is the active native scroll (or the list during folder nav).
+    /// Any other path that left one up gets forced down here, so the
+    /// page text is never drawn by two layers at once.
+    pub fn hide_stale_scroll_surfaces(&mut self) {
+        let active = self.nscroll.as_ref().map(|s| s.pane);
+        let mut commit = false;
+        for pane in [Pane::Page, Pane::List, Pane::Search, Pane::Settings] {
+            let in_use = active == Some(pane) || (pane == Pane::List && self.nav.is_some());
+            if in_use || self.panes_hidden[pane as usize] {
+                continue;
+            }
+            let pair = match pane {
+                Pane::Page => &self.panes.page,
+                Pane::List => &self.panes.list,
+                Pane::Search => &self.panes.search,
+                Pane::Settings => &self.panes.settings,
+            };
+            for surface in pair.iter().flatten() {
+                self.gfx.set_opacity(surface, 0.0);
+            }
+            self.panes_hidden[pane as usize] = true;
+            commit = true;
+        }
+        if commit {
+            self.gfx.commit();
+        }
     }
 
 
     // ------------------------------------------------------ favorites
     pub fn fav_locked(&self) -> bool {
-        self.fav_anim.is_some()
+        self.fav_anim_until.is_some_and(|t| t > std::time::Instant::now())
     }
 
     pub fn fav_is_current(&self) -> bool {
         !self.current_path.as_os_str().is_empty() && self.favorites.contains(&self.current_path)
     }
 
-    pub fn fav_show_target(&self) -> f32 {
-        if self.settings.fav_pinned
+    fn fav_want_visible(&self) -> bool {
+        self.settings.fav_pinned
             || self.fav_hover
             || self.fav_locked()
             || matches!(self.drag, super::Drag::FavButton(..))
             || self.fav_last_active.elapsed().as_secs_f32() < self.settings.fav_hide_delay
-        {
-            1.0
-        } else {
-            0.0
+    }
+
+    /// Reconcile intended visibility; the animation itself is one
+    /// DirectComposition spring started by draw_fav, never per-frame.
+    pub fn fav_sync(&mut self) {
+        let want = self.fav_want_visible();
+        if want != self.fav_visible {
+            self.fav_visible = want;
+            self.fav_pending = Some(if want { FavMotion::Show } else { FavMotion::Hide });
+            self.fav_lock();
+            self.dirty_fav = true;
         }
+        self.fav_schedule();
+    }
+
+    fn fav_lock(&mut self) {
+        if self.settings.anim.enabled {
+            let dur = (self.settings.anim.duration * 2.0).max(0.25);
+            self.fav_anim_until = Some(std::time::Instant::now() + std::time::Duration::from_secs_f32(dur));
+        } else {
+            self.fav_anim_until = None;
+        }
+    }
+
+    /// One timer covers the animation lock and the auto-hide deadline.
+    fn fav_schedule(&mut self) {
+        let now = std::time::Instant::now();
+        let mut wake: Option<f32> = None;
+        if let Some(t) = self.fav_anim_until {
+            wake = Some((t - now).as_secs_f32().max(0.01));
+        }
+        if self.fav_visible && !self.settings.fav_pinned && !self.fav_hover {
+            let left = self.settings.fav_hide_delay - self.fav_last_active.elapsed().as_secs_f32();
+            wake = Some(wake.map_or(left.max(0.01), |w| w.min(left.max(0.01))));
+        }
+        match wake {
+            Some(w) => unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_FAV, (w * 1000.0) as u32 + 10, None);
+            },
+            None => unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_FAV);
+            },
+        }
+    }
+
+    pub fn on_fav_timer(&mut self) {
+        if !self.fav_locked() {
+            self.fav_anim_until = None;
+            if self.fav_ring {
+                self.fav_ring = false;
+                self.dirty_fav = true;
+            }
+        }
+        self.fav_sync();
     }
 
     pub fn fav_entry_target(&self) -> f32 {
@@ -460,16 +538,13 @@ impl App {
         }
     }
 
-    fn start_fav_anim(&mut self, kind: FavKind) {
-        if self.settings.anim.enabled {
-            self.fav_anim = Some(FavAnim {
-                kind,
-                start: std::time::Instant::now(),
-                dur: (self.settings.anim.duration * 1.7).max(0.25),
-            });
-        }
+    fn start_fav_pulse(&mut self, expanding: bool) {
+        self.fav_visible = true;
+        self.fav_ring = true;
+        self.fav_pending = Some(FavMotion::Pulse(expanding));
+        self.fav_lock();
         self.dirty_fav = true;
-        self.sync_ticker();
+        self.fav_schedule();
     }
 
     pub fn toggle_favorite(&mut self) {
@@ -479,7 +554,7 @@ impl App {
         let on = self.favorites.toggle(&self.current_path.clone());
         let _ = self.favorites.save(&self.paths.favorites_file());
         self.fav_last_active = std::time::Instant::now();
-        self.start_fav_anim(FavKind::Toggle(on));
+        self.start_fav_pulse(on);
         self.redraw();
     }
 
@@ -489,7 +564,7 @@ impl App {
         }
         self.settings.fav_pinned = !self.settings.fav_pinned;
         self.fav_last_active = std::time::Instant::now();
-        self.start_fav_anim(FavKind::Pin(self.settings.fav_pinned));
+        self.start_fav_pulse(self.settings.fav_pinned);
         self.schedule_save();
         self.redraw();
     }
@@ -576,26 +651,13 @@ impl App {
 
     pub fn step_fav(&mut self, dt: f32) {
         let k = 1.0 - (-dt * 14.0).exp();
-        let (show_t, entry_t) = (self.fav_show_target(), self.fav_entry_target());
-        if (show_t - self.fav_show).abs() > 0.003 {
-            self.fav_show += (show_t - self.fav_show) * k;
-            self.dirty_fav = true;
-        } else if self.fav_show != show_t {
-            self.fav_show = show_t;
-            self.dirty_fav = true;
-        }
+        let entry_t = self.fav_entry_target();
         if (entry_t - self.fav_entry).abs() > 0.003 {
             self.fav_entry += (entry_t - self.fav_entry) * k;
             self.redraw();
         } else if self.fav_entry != entry_t {
             self.fav_entry = entry_t;
             self.redraw();
-        }
-        if let Some(a) = &self.fav_anim {
-            if a.start.elapsed().as_secs_f32() >= a.dur {
-                self.fav_anim = None;
-            }
-            self.dirty_fav = true;
         }
         let mut drop_panel = false;
         if let Some(p) = &mut self.fav_panel {

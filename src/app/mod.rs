@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 4;
+pub const BUILD: u32 = 5;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -305,9 +305,13 @@ pub struct App {
     pub toast: Option<String>,
     // favorites
     pub favorites: crate::favorites::FavoritesStore,
-    /// 0 = hidden, 1 = fully shown (auto-hide mode).
-    pub fav_show: f32,
-    pub fav_anim: Option<motion::FavAnim>,
+    /// Intended visibility; DComp runs the show/hide animation.
+    pub fav_visible: bool,
+    pub fav_anim_until: Option<Instant>,
+    pub fav_pending: Option<motion::FavMotion>,
+    pub fav_ring: bool,
+    /// Scroll surfaces already forced hidden (ghost guard), per pane.
+    pub panes_hidden: [bool; 4],
     pub fav_hover: bool,
     pub fav_last_active: Instant,
     pub fav_open: bool,
@@ -429,8 +433,11 @@ impl App {
             menu: None,
             toast: None,
             favorites,
-            fav_show: 1.0,
-            fav_anim: None,
+            fav_visible: true,
+            fav_anim_until: None,
+            fav_pending: None,
+            fav_ring: false,
+            panes_hidden: [true; 4],
             fav_hover: false,
             fav_last_active: Instant::now(),
             fav_open: false,
@@ -1145,11 +1152,8 @@ impl App {
             || (self.list_target - self.list_scroll).abs() > 0.3
             || self.autoscroll.is_some()
             || self.menu.as_ref().is_some_and(|m| !m.motion.settled())
-            || self.fav_anim.is_some()
             || self.fav_panel.as_ref().is_some_and(|p| !p.motion.settled())
             || (self.fav_entry_target() - self.fav_entry).abs() > 0.003
-            || (self.fav_show_target() - self.fav_show).abs() > 0.003
-            || (!self.settings.fav_pinned && self.fav_show > 0.003)
     }
 
     /// Run the frame ticker only while something is moving.

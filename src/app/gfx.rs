@@ -401,6 +401,35 @@ impl Gfx {
         let _ = run();
     }
 
+    /// Favorite button show/hide/pulse: spring scale + opacity + rise,
+    /// all run by DWM from one picture. `rise` is the Y travel in px
+    /// (positive = starts lower and rises into place).
+    pub fn fav_animate(&self, s: &Surface, x: f32, y: f32, scale: (f32, f32), opacity: (f32, f32), rise: f32, a: &Anim) {
+        let Some(dev) = self.device2() else { return };
+        s.pos.set((x, y));
+        let run = || -> Result<()> {
+            unsafe {
+                s.visual.SetOffsetX2(x)?;
+                if !a.enabled {
+                    s.visual.SetOffsetY2(y)?;
+                    s.visual.SetTransform(None::<&IDCompositionTransform>)?;
+                    s.visual.cast::<IDCompositionVisual3>()?.SetOpacity2(opacity.1)?;
+                    return dev.Commit();
+                }
+                s.visual.SetOffsetY(&self.spring(y + rise, y, a.duration, a.damping)?)?;
+                let t = dev.CreateScaleTransform()?;
+                t.SetCenterX2(s.w as f32 / 2.0)?;
+                t.SetCenterY2(s.h as f32 / 2.0)?;
+                t.SetScaleX(&self.spring(scale.0, scale.1, a.duration, a.damping)?)?;
+                t.SetScaleY(&self.spring(scale.0, scale.1, a.duration, a.damping)?)?;
+                s.visual.SetTransform(&t)?;
+                s.visual.cast::<IDCompositionVisual3>()?.SetOpacity(&self.spring(opacity.0, opacity.1, a.duration, 1.0)?)?;
+                dev.Commit()
+            }
+        };
+        let _ = run();
+    }
+
     /// Static position and opacity without committing (for atomic swaps).
     pub fn set(&self, s: &Surface, x: f32, y: f32, opacity: f32) {
         s.pos.set((x, y));

@@ -94,6 +94,8 @@ impl App {
         }
         self.menu_surface = self.gfx.surface(2, 2);
         self.toast_surface = self.gfx.surface(2, 2);
+        self.dirty_fav = true;
+        self.fav_sync();
     }
 
     pub fn save_all(&mut self) {
@@ -165,7 +167,7 @@ impl App {
                     .map_or(Id::Panel, |w| w.id);
             }
         }
-        if self.fav_show > 0.5 && self.fav_rect().contains(x, y) {
+        if self.fav_visible && self.fav_rect().contains(x, y) {
             return Id::FavButton;
         }
         if self.fav_open {
@@ -581,20 +583,21 @@ impl App {
                 a.moved = true;
             }
         }
-        let fav_hover = self.fav_show > 0.05 && self.fav_rect().contains(x, y);
+        // Sense zone around the button, independent of whether it is
+        // currently shown, so an unpinned hidden button can be woken.
+        let zone = self.fav_rect();
+        let pad = self.s(24.0);
+        let fav_hover = x >= zone.x - pad && x <= zone.x + zone.w + pad && y >= zone.y - pad && y <= zone.y + zone.h + pad;
         if fav_hover != self.fav_hover {
             self.fav_hover = fav_hover;
             if fav_hover {
                 self.fav_last_active = Instant::now();
             }
-            self.dirty_fav = true;
-            self.sync_ticker();
+            self.fav_sync();
         } else if fav_hover {
             self.fav_last_active = Instant::now();
         }
-        if (self.fav_entry_target() - self.fav_entry).abs() > 0.003
-            || (self.fav_show_target() - self.fav_show).abs() > 0.003
-        {
+        if (self.fav_entry_target() - self.fav_entry).abs() > 0.003 {
             self.sync_ticker();
         }
         let id = self.hit_test(x, y);
@@ -621,7 +624,7 @@ impl App {
     fn wheel(&mut self, x: f32, y: f32, delta: f32, ctrl: bool) {
         let notches = delta / 120.0;
         let step = notches * self.s(60.0);
-        if self.fav_show > 0.5 && self.fav_rect().contains(x, y) {
+        if self.fav_visible && self.fav_rect().contains(x, y) {
             self.fav_resize(notches);
         } else if self.settings_open && self.settings_panel().rect.contains(x, y) {
             let p = self.settings_panel();
@@ -810,6 +813,7 @@ impl App {
             motion::TIMER_PRESS => self.end_press(),
             motion::TIMER_NAV => self.end_nav(),
             motion::TIMER_SCROLL => self.end_scroll(),
+            motion::TIMER_FAV => self.on_fav_timer(),
             TIMER_TOAST => {
                 kill(self.hwnd);
                 self.toast = None;
@@ -1028,11 +1032,23 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             with(|a| {
                 a.hover = Id::Nothing;
                 a.fav_hover = false;
-                a.dirty_fav = true;
+                a.fav_sync();
                 a.sync_ticker();
                 a.dirty_search = a.search_open;
                 a.dirty_settings = a.settings_open;
                 a.redraw();
+            });
+        }
+        WM_RBUTTONDOWN => {
+            let (x, y) = xy(lp);
+            with(|a| {
+                let m = a.main_layout();
+                let on_panel = (a.search_open && a.search_panel().rect.contains(x, y))
+                    || (a.settings_open && a.settings_panel().rect.contains(x, y));
+                if m.view.contains(x, y) && !on_panel && a.menu.is_none() {
+                    a.end_scroll();
+                    a.open_search();
+                }
             });
         }
         WM_LBUTTONDOWN => {
@@ -1072,7 +1088,7 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_MBUTTONDOWN => {
             let (x, y) = xy(lp);
             with(|a| {
-                if a.fav_show > 0.5 && a.fav_rect().contains(x, y) {
+                if a.fav_visible && a.fav_rect().contains(x, y) {
                     a.toggle_fav_pin();
                     return;
                 }
