@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 8;
+pub const BUILD: u32 = 9;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -335,6 +335,9 @@ pub struct App {
     pub panes_hidden: [bool; 4],
     /// Mouse inside the wake sense zone (button + 24pt): visibility only.
     pub fav_wake: bool,
+    /// Wake already spent for this stay in the zone: after a hide
+    /// the ring must be left and re-entered to wake again (build 9).
+    pub fav_wake_spent: bool,
     /// Mouse actually on the button body: highlight only.
     pub fav_hover: bool,
     pub fav_last_active: Instant,
@@ -474,6 +477,7 @@ impl App {
             fav_star_key: (0, 0),
             panes_hidden: [true; 4],
             fav_wake: false,
+            fav_wake_spent: false,
             fav_hover: false,
             fav_last_active: Instant::now(),
             fav_open: false,
@@ -1073,9 +1077,12 @@ impl App {
             11 => ("滚动跟手速度", a.scroll_speed, 6.0, 60.0, 1.0),
             13 => ("正文卡片不透明度", self.settings.card_opacity, 0.3, 1.0, 0.02),
             14 => ("收藏按钮消隐延迟 秒", self.settings.fav_hide_delay, 0.01, 5.0, 0.01),
+            15 => ("滚动距离 行/格", a.scroll_lines, 1.0, 10.0, 0.5),
             _ => ("正文宽度(字)", self.settings.text_width, 0.0, 90.0, 2.0),
         };
-        let text = if i == 12 && value < 1.0 {
+        let text = if i == 15 {
+            format!("{value:.1}")
+        } else if i == 12 && value < 1.0 {
             "不限".to_string()
         } else if step >= 1.0 {
             format!("{value:.0}")
@@ -1109,6 +1116,7 @@ impl App {
             11 => a.scroll_speed = v,
             13 => self.settings.card_opacity = v,
             14 => self.settings.fav_hide_delay = v,
+            15 => a.scroll_lines = v,
             _ => {
                 self.settings.text_width = v;
                 self.rebuild_rows();

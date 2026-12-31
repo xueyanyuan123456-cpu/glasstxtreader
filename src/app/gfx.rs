@@ -352,9 +352,14 @@ impl Gfx {
     /// with B chosen so y'(0) = vel0. Exact slopes at every key.
     pub fn ease_y_v(&self, s: &Surface, from: f32, to: f32, vel0: f32, speed: f32) {
         let Some(dev) = self.device2() else { return };
-        const N: usize = 32;
         let total = 7.0 / speed;
-        let h = total / N as f32;
+        // Segment <= ~9ms so slow speeds (total 1.17s at speed 6)
+        // do not overshoot between coarse cubic keys (build 9).
+        let n = ((total / 0.009).ceil() as usize).clamp(32, 192);
+        let h = total / n as f32;
+        // Clamp initial velocity so a retarget cannot shoot past
+        // the target and come back (visible artifact at low speed).
+        let vel0 = vel0.clamp(-speed * (to - from).abs() * 1.5, speed * (to - from).abs() * 1.5);
         let b = vel0 - speed * (to - from);
         let at = |i: usize| {
             let t = i as f32 * h;
@@ -368,7 +373,7 @@ impl Gfx {
         let run = || -> Result<()> {
             unsafe {
                 let anim = dev.CreateAnimation()?;
-                for i in 0..N {
+                for i in 0..n {
                     let (p0, p1, m0, m1) = (at(i), at(i + 1), slope(i), slope(i + 1));
                     let c2 = 3.0 * (p1 - p0) / (h * h) - (2.0 * m0 + m1) / h;
                     let c3 = 2.0 * (p0 - p1) / (h * h * h) + (m0 + m1) / (h * h);

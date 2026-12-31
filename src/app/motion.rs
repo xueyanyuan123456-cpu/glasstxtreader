@@ -447,10 +447,11 @@ impl App {
         if (to - target).abs() < 0.5 && self.nscroll.is_none() {
             return true; // at the edge; nothing to do
         }
-        // Tall cached layer: cover the view plus a view above and
-        // below, so continuous notches reuse it without redraw.
-        let layer_h = (view.h * 3.0).min(max + view.h).max(view.h);
-        let want_top = (to.min(from) - view.h).clamp(0.0, (max + view.h - layer_h).max(0.0));
+        // Tall cached layer: cover the view plus two views above
+        // and below (build 9, was one), so slow long scrolls stay
+        // inside the cache instead of swapping layers mid-flight.
+        let layer_h = (view.h * 5.0).min(max + view.h).max(view.h);
+        let want_top = (to.min(from) - view.h * 2.0).clamp(0.0, (max + view.h - layer_h).max(0.0));
         let reuse = self.nscroll.as_ref().is_some_and(|s| {
             s.key == key && s.view == view
                 && to >= s.layer_top && to + view.h <= s.layer_top + s.layer_h
@@ -463,7 +464,7 @@ impl App {
         } else {
             let top = want_top.floor();
             let height = layer_h.ceil() + 2.0;
-            if height > view.h * 5.0 {
+            if height > view.h * 5.0 + 4.0 {
                 return false;
             }
             let layer = match pane {
@@ -684,9 +685,13 @@ impl App {
     }
 
     fn fav_want_visible(&self) -> bool {
+        // Build 9: the padded wake zone only wakes a hidden button;
+        // holding is the button body alone, so leaving the body
+        // starts the hide delay at once. The show-animation lock no
+        // longer blocks hiding: hide interrupts show.
         self.settings.fav_pinned
-            || self.fav_wake
-            || self.fav_locked()
+            || self.fav_hover
+            || (!self.fav_visible && self.fav_wake && !self.fav_wake_spent)
             || matches!(self.drag, super::Drag::FavButton(..))
             || self.fav_last_active.elapsed().as_secs_f32() < self.settings.fav_hide_delay
     }
@@ -696,6 +701,9 @@ impl App {
     pub fn fav_sync(&mut self) {
         let want = self.fav_want_visible();
         if want != self.fav_visible {
+            if !want && self.fav_wake {
+                self.fav_wake_spent = true;
+            }
             self.fav_visible = want;
             self.fav_pending = Some(if want { FavMotion::Show } else { FavMotion::Hide });
             self.fav_lock((self.settings.anim.duration * 2.0).max(0.25));
@@ -717,15 +725,15 @@ impl App {
         let now = std::time::Instant::now();
         let mut wake: Option<f32> = None;
         if let Some(t) = self.fav_anim_until {
-            wake = Some((t - now).as_secs_f32().max(0.01));
+            wake = Some((t - now).as_secs_f32());
         }
-        if self.fav_visible && !self.settings.fav_pinned && !self.fav_wake {
+        if self.fav_visible && !self.settings.fav_pinned && !self.fav_hover {
             let left = self.settings.fav_hide_delay - self.fav_last_active.elapsed().as_secs_f32();
-            wake = Some(wake.map_or(left.max(0.01), |w| w.min(left.max(0.01))));
+            wake = Some(wake.map_or(left, |w| w.min(left)));
         }
         match wake {
             Some(w) => unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_FAV, (w * 1000.0) as u32 + 10, None);
+                let _ = SetTimer(Some(self.hwnd), TIMER_FAV, ((w * 1000.0).ceil() as u32).max(1), None);
             },
             None => unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_FAV);

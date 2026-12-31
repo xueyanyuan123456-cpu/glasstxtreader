@@ -269,6 +269,7 @@ impl App {
         for i in 9..12 {
             slider(&mut body, &mut y, i);
         }
+        slider(&mut body, &mut y, 15);
         section(&mut body, &mut y, "阅读与搜索");
         slider(&mut body, &mut y, 12);
         let threads = match self.settings.search_threads {

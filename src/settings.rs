@@ -143,10 +143,12 @@ pub struct Anim {
     pub duration: f32,
     pub damping: f32,
     pub scroll_speed: f32,
+    /// Wheel distance in text lines per notch (default 3).
+    pub scroll_lines: f32,
 }
 impl Default for Anim {
     fn default() -> Self {
-        Self { enabled: true, morph_menu: true, duration: 0.35, damping: 0.75, scroll_speed: 18.0 }
+        Self { enabled: true, morph_menu: true, duration: 0.35, damping: 0.75, scroll_speed: 18.0, scroll_lines: 3.0 }
     }
 }
 
@@ -217,6 +219,7 @@ impl Settings {
         s.anim.duration = s.anim.duration.clamp(0.1, 0.8);
         s.anim.damping = s.anim.damping.clamp(0.4, 1.0);
         s.anim.scroll_speed = s.anim.scroll_speed.clamp(6.0, 60.0);
+        s.anim.scroll_lines = s.anim.scroll_lines.clamp(1.0, 10.0);
         s
     }
 

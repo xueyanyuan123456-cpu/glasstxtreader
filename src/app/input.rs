@@ -64,7 +64,7 @@ impl App {
         self.fav_anim = None;
         self.fav_bubble_r = 0.0;
         self.fav_star_key = (0, 0);
-        self.fav_visible = self.settings.fav_pinned || self.fav_wake
+        self.fav_visible = self.settings.fav_pinned || self.fav_hover
             || self.fav_last_active.elapsed().as_secs_f32() < self.settings.fav_hide_delay;
         self.press = None;
         self.press_surface = None;
@@ -642,15 +642,22 @@ impl App {
         if hover != self.fav_hover {
             self.fav_hover = hover;
             self.dirty_fav = true;
+            // Leaving the body starts the hide delay now; the padded
+            // zone around it no longer holds the button (build 9).
+            self.fav_last_active = Instant::now();
+            self.fav_sync();
+        } else if hover {
+            self.fav_last_active = Instant::now();
         }
         if wake != self.fav_wake {
             self.fav_wake = wake;
-            if wake {
-                self.fav_last_active = Instant::now();
+            if !wake {
+                self.fav_wake_spent = false;
             }
-            self.fav_sync();
-        } else if wake {
-            self.fav_last_active = Instant::now();
+            if wake && !self.fav_visible {
+                self.fav_last_active = Instant::now();
+                self.fav_sync();
+            }
         }
         if (self.fav_entry_target() - self.fav_entry).abs() > 0.003 {
             self.sync_ticker();
@@ -677,7 +684,8 @@ impl App {
 
     fn wheel(&mut self, x: f32, y: f32, delta: f32, ctrl: bool) {
         let notches = delta / 120.0;
-        let step = notches * self.s(60.0);
+        let lines = self.settings.anim.scroll_lines;
+        let step = notches * self.s(60.0) * (lines / 3.0);
         if self.fav_visible && self.fav_rect().contains(x, y) {
             self.fav_resize(notches);
         } else if self.settings_open && self.settings_panel().rect.contains(x, y) {
@@ -700,7 +708,7 @@ impl App {
         } else if ctrl {
             self.set_font(self.settings.font_size + notches.signum());
         } else if self.main_layout().sidebar.is_some_and(|r| r.contains(x, y)) {
-            let delta = -notches * self.s(ROW_H) * 3.0;
+            let delta = -notches * self.s(ROW_H) * lines;
             if !self.wheel_native(motion::Pane::List, delta) {
                 self.list_target = (self.list_target + delta).clamp(0.0, self.list_max());
                 if !self.settings.anim.enabled {
@@ -709,7 +717,7 @@ impl App {
                 self.redraw();
             }
         } else {
-            let delta = -notches * self.row_h() * 3.0;
+            let delta = -notches * self.row_h() * lines;
             if !self.wheel_native(motion::Pane::Page, delta) {
                 self.scroll_by(delta);
             }
@@ -1093,6 +1101,7 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 a.hover = Id::Nothing;
                 a.fav_hover = false;
                 a.fav_wake = false;
+                a.fav_last_active = std::time::Instant::now();
                 a.dirty_fav = true;
                 a.dirty_fav_entry = true;
                 a.dirty_fav_panel = a.fav_panel.is_some();
