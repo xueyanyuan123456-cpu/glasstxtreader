@@ -56,7 +56,7 @@ impl App {
         self.dirty_fav_panel = false;
         self.dirty_menu = false;
         self.layers = None;
-        for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface, &mut self.fav_surface, &mut self.fav_panel_surface, &mut self.fav_entry_surface, &mut self.thumb_surface, &mut self.hover_surface, &mut self.search_header_surface, &mut self.settings_header_surface] {
+        for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface, &mut self.fav_surface, &mut self.fav_panel_surface, &mut self.fav_entry_surface, &mut self.thumb_surface, &mut self.hover_surface, &mut self.sel_surface, &mut self.search_header_surface, &mut self.settings_header_surface] {
             *s = None;
         }
         self.fav_box = None;
@@ -110,6 +110,11 @@ impl App {
         }
         self.fav_entry_surface = self.gfx.surface(2, 2);
         self.fav_panel_surface = self.gfx.surface(2, 2);
+        // Selected-row glass marker above list/panel, below panels
+        // and hover (build 16).
+        self.sel_surface = self.gfx.surface(2, 2);
+        self.sel_cur = None;
+        self.sel_layer = None;
         self.search_surface = self.gfx.surface(2, 2);
         self.panes.search_box = self.gfx.container();
         if let Some(b) = &self.panes.search_box {

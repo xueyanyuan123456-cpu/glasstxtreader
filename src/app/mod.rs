@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 15;
+pub const BUILD: u32 = 16;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -243,6 +243,11 @@ pub struct App {
     pub hover_radius: f32,
     pub hover_alpha: f32,
     pub hover_layer: Option<Layer>,
+    /// Selected-row liquid-glass marker (build 16): one surface,
+    /// spring-slides to the current file row on switch.
+    pub sel_surface: Option<Surface>,
+    pub sel_cur: Option<crate::glass::spring::Rect>,
+    pub sel_layer: Option<Layer>,
     /// Panel header strips above the native-scroll containers:
     /// scrolling body content can never paint over the title.
     pub search_header_surface: Option<Surface>,
@@ -419,6 +424,9 @@ impl App {
             hover_radius: 0.0,
             hover_alpha: 0.0,
             hover_layer: None,
+            sel_surface: None,
+            sel_cur: None,
+            sel_layer: None,
             search_header_surface: None,
             settings_header_surface: None,
             fav_surface: None,
@@ -1250,6 +1258,7 @@ impl App {
             || (self.fav_anim.is_some() && self.fav_bubble_r > 0.0)
             || (self.fav_entry_target() - self.fav_entry).abs() > 0.003
             || self.hover_moving()
+            || self.sel_moving()
     }
 
     /// Run the frame ticker only while something is moving.
@@ -1293,6 +1302,7 @@ impl App {
         self.step_menu(dt);
         self.step_fav(dt);
         self.step_hover(dt);
+        self.step_sel(dt);
     }
 }
 

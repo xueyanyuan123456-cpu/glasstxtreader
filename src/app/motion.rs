@@ -468,6 +468,13 @@ impl App {
         // a stale container must never let body content paint
         // outside the pane (settings theme cards over the title).
         self.gfx.set_container(&boxv, view);
+        // Header strip re-presented on top every panel notch
+        // (build 16), so scrolling content can never cover it.
+        match pane {
+            Pane::Settings => { let p = self.settings_panel(); self.present_panel_header(true, &p); }
+            Pane::Search => { let p = self.search_panel(); self.present_panel_header(false, &p); }
+            _ => {}
+        }
         let first = self.nscroll.is_none();
         let (front, layer_top, layer_h) = if reuse {
             let s = self.nscroll.as_ref().unwrap();
@@ -1126,16 +1133,12 @@ impl App {
         }
         self.fav_open = true;
         self.fav_panel = Some(FavPanel { from_button: true, motion, region, target, pivot: btn, content, icon });
-        // Native single layer (build 15): the morph glass starts
-        // exactly on the button; resident button layers hide in
-        // the same commit, star content rides the morph icon.
-        self.dirty_fav = true;
+        // True single layer (build 16): the button's own glass
+        // surface morphs into the page beside the button; no
+        // second surface takes over, nothing hides/restores.
         self.paint_fav_icon();
         self.paint_fav_content();
         self.present_fav_panel();
-        if let Some(s) = &self.fav_panel_surface {
-            self.gfx.place(s, region.x, region.y, 1.0);
-        }
         self.sync_ticker();
         self.redraw();
     }
@@ -1177,16 +1180,11 @@ impl App {
         let from_button = self.fav_panel.as_ref().is_some_and(|p| p.from_button);
         if self.fav_panel.take().is_some() {
             if from_button && !self.fav_open {
-                // Morph landed on the button: resident layers take
-                // over the same spot in the same commit.
+                // Morph landed back on the button: the same glass
+                // surface repaints as the resting button in the
+                // same commit (draw_fav), no layer hand-off.
                 self.dirty_fav = true;
-                let btn = self.fav_rect();
-                if let Some(v) = &self.fav_box {
-                    self.gfx.fav_box_place(v, btn.x - btn.w / 2.0, btn.y - btn.h / 2.0,
-                        if self.fav_visible { 1.0 } else { 0.0 });
-                }
-            }
-            if let Some(s) = &self.fav_panel_surface {
+            } else if let Some(s) = &self.fav_panel_surface {
                 self.gfx.place(s, 0.0, 0.0, 0.0);
             }
             self.dirty_fav_entry = true;

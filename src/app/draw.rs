@@ -131,6 +131,7 @@ impl App {
             self.draw_fav();
         }
         self.sync_hover_glass();
+        self.sync_sel();
     }
 
     /// Glass hover block target (window px, radius), or None.
@@ -150,12 +151,20 @@ impl App {
                 if self.fav_open || m.sidebar.is_none() {
                     return None;
                 }
+                // Same-row merge: the selected glass marker owns the
+                // current row, no hover feedback on top of it.
+                if self.entries.get(i).is_some_and(|e| !e.is_dir && e.path == self.current_path) {
+                    return None;
+                }
                 let r = Rect::new(m.list.x, m.list.y + i as f32 * self.s(ROW_H) - self.list_scroll + self.s(2.0),
                     m.list.w - self.s(8.0), self.s(ROW_H) - self.s(4.0));
                 (r.y + r.h > m.list.y && r.y < m.list.y + m.list.h).then_some((r, self.s(12.0)))
             }
             Id::FavRow(i) => {
                 if !self.fav_open {
+                    return None;
+                }
+                if self.favorites.list().get(i).is_some_and(|p| *p == self.current_path) {
                     return None;
                 }
                 let r = self.fav_row_rect(i);
@@ -293,20 +302,184 @@ impl App {
             self.hover_layer = self.gfx.gpu.layer(w, h).ok();
         }
         let (Some(layer), Some(l)) = (self.hover_layer.clone(), self.layers.as_ref()) else { return };
-        let g = self.settings.glass;
-        // Resample the backdrop at the live rect every frame.
-        self.gfx.glass(&layer, &l.scene_back, r, radius / self.scale, &g, self.theme(), true, (self.width, self.height));
         let t = self.theme();
+        // File/favorites rows: hover is demoted to a faint outline
+        // (build 16) so it never competes with the selected glass
+        // marker; the centre stays transparent, row text untouched.
+        if matches!(self.hover_id, Some(Id::FileRow(_)) | Some(Id::FavRow(_))) {
+            self.gfx.paint(&layer, || {
+                self.gfx.fill(Rect::new(0.0, 0.0, r.w, r.h), radius, rgb(t.ink, 0.045));
+                self.gfx.stroke(Rect::new(0.6, 0.6, r.w - 1.2, r.h - 1.2),
+                    (radius - 0.6).max(0.0), rgb(t.ink, 0.18));
+            });
+            if let Some(s) = &mut self.hover_surface {
+                self.device_lost |= !self.gfx.present(s, &layer);
+                self.gfx.place(s, r.x, r.y, self.hover_alpha);
+            }
+            return;
+        }
+        let g = self.settings.glass;
+        // Resample the backdrop at the live rect every frame. The
+        // backdrop has no toolbar/menu text in it, so the hovered
+        // content is redrawn above the glass in the same layer
+        // (build 16): text always sits on top of the glass.
+        self.gfx.glass(&layer, &l.scene_back, r, radius / self.scale, &g, t, true, (self.width, self.height));
         self.gfx.over(&layer, || {
-            // Player hl_fill/hl_stroke defaults.
             self.gfx.fill(Rect::new(0.0, 0.0, r.w, r.h), radius, rgb(0xFFFFFF, 0.02));
             self.gfx.stroke(Rect::new(0.6, 0.6, r.w - 1.2, r.h - 1.2),
                 (radius - 0.6).max(0.0),
                 rgb(0xFFFFFF, if t.dark { 0.55 } else { 0.85 }));
+            match self.hover_id {
+                Some(Id::MenuItem(i)) => {
+                    if let Some(menu) = &self.menu {
+                        let items = self.menu_items(menu.kind);
+                        if let Some((name, on)) = items.get(i) {
+                            if *on {
+                                self.draw_icon("\u{2713}", Rect::new(self.s(8.0), 0.0, self.s(20.0), r.h), rgb(t.accent, 1.0));
+                            }
+                            self.gfx.text(name, Rect::new(self.s(32.0), 0.0, r.w - self.s(36.0), r.h), Style::Ui, rgb(t.ink, 1.0));
+                        }
+                    }
+                }
+                Some(Id::FavEntry) => {
+                    self.gfx.star(self.s(22.0), r.h / 2.0, self.s(8.0), rgb(0xF5B301, 1.0), true, self.s(1.4));
+                    self.gfx.text(
+                        &format!("收藏夹 · {} 个", self.favorites.count()),
+                        Rect::new(self.s(38.0), 0.0, r.w - self.s(48.0), r.h),
+                        Style::Bold, rgb(t.ink, 0.95));
+                }
+                Some(id) => {
+                    // Toolbar / search-panel widget content above glass.
+                    let widget = if self.search_open {
+                        let p = self.search_panel();
+                        p.widgets.into_iter().find(|w| w.id == id)
+                            .map(|w| Widget { id: w.id, r: Rect::new(p.rect.x + w.r.x - r.x, p.rect.y + w.r.y - r.y, w.r.w, w.r.h), kind: w.kind })
+                    } else {
+                        self.main_layout().widgets.into_iter().find(|w| w.id == id)
+                            .map(|w| Widget { id: w.id, r: Rect::new(w.r.x - r.x, w.r.y - r.y, w.r.w, w.r.h), kind: w.kind })
+                    };
+                    if let Some(w) = widget {
+                        self.draw_widget(&w, false);
+                    }
+                }
+                None => {}
+            }
         });
         if let Some(s) = &mut self.hover_surface {
             self.device_lost |= !self.gfx.present(s, &layer);
             self.gfx.place(s, r.x, r.y, self.hover_alpha);
+        }
+    }
+
+    // ------------------------------------------------ selected marker
+    /// Current-row rect for the glass marker, or None when there is
+    /// no visible current row (build 16).
+    pub fn sel_target(&self) -> Option<Rect> {
+        if self.fav_open {
+            let p = self.fav_panel.as_ref()?;
+            if !p.motion.settled() {
+                return None;
+            }
+            let i = self.favorites.list().iter().position(|x| *x == self.current_path)?;
+            let r = self.fav_row_rect(i);
+            let list = self.fav_list_rect();
+            return (r.y + r.h > list.y && r.y < list.y + list.h).then_some(r);
+        }
+        if self.list_scrolling() {
+            return None;
+        }
+        let m = self.main_layout();
+        let list = m.list;
+        if m.sidebar.is_none() {
+            return None;
+        }
+        let i = self.entries.iter().position(|e| !e.is_dir && e.path == self.current_path)?;
+        let r = Rect::new(list.x, list.y + i as f32 * self.s(ROW_H) - self.list_scroll + self.s(2.0),
+            list.w - self.s(8.0), self.s(ROW_H) - self.s(4.0));
+        (r.y + r.h > list.y && r.y < list.y + list.h).then_some(r)
+    }
+
+    pub fn sel_moving(&self) -> bool {
+        match (self.sel_cur, self.sel_target()) {
+            (Some(c), Some(t)) => (c.x - t.x).abs() > 0.5 || (c.y - t.y).abs() > 0.5
+                || (c.w - t.w).abs() > 0.5 || (c.h - t.h).abs() > 0.5,
+            _ => false,
+        }
+    }
+
+    pub fn sync_sel(&mut self) {
+        match self.sel_target() {
+            None => {
+                self.sel_cur = None;
+                if let Some(s) = &self.sel_surface {
+                    self.gfx.place(s, 0.0, 0.0, 0.0);
+                }
+            }
+            Some(t) => {
+                if self.sel_cur.is_none() || !self.settings.anim.enabled {
+                    self.sel_cur = Some(t);
+                    self.draw_sel();
+                } else if self.sel_moving() {
+                    self.sync_ticker();
+                    self.draw_sel();
+                } else {
+                    self.draw_sel();
+                }
+            }
+        }
+    }
+
+    pub fn step_sel(&mut self, dt: f32) {
+        let (Some(c), Some(t)) = (self.sel_cur, self.sel_target()) else { return };
+        if !self.sel_moving() {
+            return;
+        }
+        // Spring slide to the newly selected row (player current-row
+        // marker), retargetable mid-flight.
+        let k = 1.0 - (-dt * 16.0).exp();
+        let lerp = |a: f32, b: f32| a + (b - a) * k;
+        let mut n = Rect::new(lerp(c.x, t.x), lerp(c.y, t.y), lerp(c.w, t.w), lerp(c.h, t.h));
+        if (n.y - t.y).abs() <= 0.5 && (n.x - t.x).abs() <= 0.5 {
+            n = t;
+        }
+        self.sel_cur = Some(n);
+        self.draw_sel();
+    }
+
+    fn draw_sel(&mut self) {
+        let Some(r) = self.sel_cur else { return };
+        let (w, h) = ((r.w as u32).max(2), (r.h as u32).max(2));
+        if self.sel_layer.as_ref().is_none_or(|l| l.w != w || l.h != h) {
+            self.sel_layer = self.gfx.gpu.layer(w, h).ok();
+        }
+        let (Some(layer), Some(l)) = (self.sel_layer.clone(), self.layers.as_ref()) else { return };
+        let g = self.settings.glass;
+        let t = self.theme();
+        // Liquid glass, true backdrop sampling at the live rect,
+        // parameters bound to settings.glass; row text redrawn
+        // above the glass in the same layer.
+        self.gfx.glass(&layer, &l.scene_back, r, self.s(12.0) / self.scale, &g, t, true, (self.width, self.height));
+        self.gfx.over(&layer, || {
+            self.gfx.stroke(Rect::new(0.6, 0.6, r.w - 1.2, r.h - 1.2), self.s(11.4),
+                rgb(0xFFFFFF, if t.dark { 0.35 } else { 0.85 }));
+            if self.fav_open {
+                if let Some(path) = self.favorites.list().iter().find(|x| **x == self.current_path) {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+                    let parent = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                    self.gfx.star(self.s(16.0), r.h / 2.0, self.s(7.0), rgb(0xF5B301, 1.0), true, self.s(1.2));
+                    self.gfx.text(&name, Rect::new(self.s(30.0), self.s(4.0), r.w - self.s(40.0), self.s(22.0)), Style::Bold, rgb(t.ink, 0.95));
+                    self.gfx.text(&parent, Rect::new(self.s(30.0), self.s(26.0), r.w - self.s(40.0), self.s(18.0)), Style::Small, rgb(t.ink, 0.55));
+                }
+            } else if let Some(e) = self.entries.iter().find(|e| !e.is_dir && e.path == self.current_path) {
+                let title = Rect::new(self.s(10.0), self.s(4.0), r.w - self.s(20.0), self.s(22.0));
+                self.gfx.text(&e.name, title, Style::Bold, rgb(t.ink, 0.95));
+                let sub = format!("{}  ·  {}", fmt_size(e.size), fmt_time(e.mtime));
+                self.gfx.text(&sub, Rect::new(title.x, self.s(26.0), title.w, self.s(18.0)), Style::Small, rgb(t.ink, 0.55));
+            }
+        });
+        if let Some(s) = &mut self.sel_surface {
+            self.device_lost |= !self.gfx.present(s, &layer);
+            self.gfx.place(s, r.x, r.y, 1.0);
         }
     }
 
@@ -470,12 +643,7 @@ impl App {
             let r = Rect::new(list.x, list.y + i as f32 * rh - scroll + self.s(2.0), list.w - self.s(8.0), rh - self.s(4.0));
             let current = !e.is_dir && e.path == self.current_path;
             let radius = self.s(12.0);
-            if current {
-                // No blue selected fill (build 15): bold title plus a
-                // neutral ink wash/stroke, never accent colour.
-                gfx.fill(r, radius, rgb(t.ink, 0.07));
-                gfx.stroke(r, radius, rgb(t.ink, 0.28));
-            } else if e.is_dir {
+            if e.is_dir {
                 gfx.fill(r, radius, rgb(t.ink, 0.045));
             }
             let title = Rect::new(r.x + self.s(10.0), r.y + self.s(4.0), r.w - self.s(20.0), self.s(22.0));
@@ -648,7 +816,7 @@ impl App {
     /// Header strip (glass + title + close) on its own surface
     /// stacked above the native-scroll container, so scrolling
     /// body content can never paint over the title (build 14).
-    fn present_panel_header(&mut self, settings: bool, p: &Panel) {
+    pub fn present_panel_header(&mut self, settings: bool, p: &Panel) {
         let Some(l) = self.layers.as_ref() else { return };
         let hh = p.body.y.max(2.0);
         let Some(layer) = self.gfx.gpu.layer(p.rect.w as u32, hh as u32).ok() else { return };
@@ -662,7 +830,7 @@ impl App {
             // under the title widgets blocks them physically; the
             // glass rim above keeps the material read.
             let t = self.theme();
-            self.gfx.fill(Rect::new(0.0, 0.0, p.rect.w, hh + g.radius), g.radius, rgb(t.card, 0.96));
+            self.gfx.fill(Rect::new(0.0, 0.0, p.rect.w, hh + g.radius), g.radius, rgb(t.card, 1.0));
             for w in p.widgets.iter().filter(|w| w.r.y + w.r.h <= p.body.y) {
                 self.draw_widget(w, settings);
             }
@@ -936,6 +1104,14 @@ impl App {
     }
 
     pub fn draw_fav(&mut self) {
+        // Build 16 true single layer: while the button page exists,
+        // the button's own glass surface IS the page (morph frames
+        // present into fav_surface); nothing here may repaint or
+        // reposition it as a button.
+        if self.fav_panel.as_ref().is_some_and(|p| p.from_button) {
+            self.fav_pending = None;
+            return;
+        }
         let pending = self.fav_pending.take();
         if !self.fav_visible && pending.is_none() && self.fav_anim.is_none() {
             if let Some(v) = &self.fav_box {
@@ -993,14 +1169,7 @@ impl App {
                     self.gfx.fav_box_animate(v, region.x, region.y, region.w, false, rise, &a);
                 }
                 None => {
-                    // Native single layer: while the button page
-                    // morph exists the button IS that glass, so the
-                    // resident button layers stay hidden; they return
-                    // only when the morph lands back on the button.
-                    let morphed = self.fav_panel.as_ref().is_some_and(|p| p.from_button);
-                    if morphed {
-                        self.gfx.fav_box_place(v, region.x, region.y, 0.0);
-                    } else if !locked {
+                    if !locked {
                         self.gfx.fav_box_place(v, region.x, region.y, if visible { 1.0 } else { 0.0 });
                     }
                 }
@@ -1013,12 +1182,19 @@ impl App {
     /// spot, so the one glass morphs button -> page in place.
     /// No beside-page, no yield, no second layer to overlap.
     pub fn fav_button_target(&self) -> Rect {
+        // Build 16: page lands BESIDE the button, toward the window
+        // interior; the button's own spot is vacated, never covered.
         let btn = self.fav_rect();
         let m = self.s(12.0);
+        let gap = self.s(14.0);
         let w = self.s(380.0).min((self.width - m * 2.0).max(self.s(200.0)));
         let h = self.s(540.0).min((self.height - m * 2.0).max(self.s(240.0)));
-        let x = if btn.x + btn.w / 2.0 > self.width / 2.0 { btn.x + btn.w - w } else { btn.x };
-        let y = if btn.y + btn.h / 2.0 > self.height / 2.0 { btn.y + btn.h - h } else { btn.y };
+        let x = if btn.x + btn.w / 2.0 > self.width / 2.0 {
+            btn.x - gap - w
+        } else {
+            btn.x + btn.w + gap
+        };
+        let y = btn.y + btn.h / 2.0 - h / 2.0;
         let x = x.clamp(m.min((self.width - w).max(0.0)), (self.width - w - m).max(m.min((self.width - w).max(0.0))));
         let y = y.clamp(m.min((self.height - h).max(0.0)), (self.height - h - m).max(m.min((self.height - h).max(0.0))));
         Rect::new(x.round(), y.round(), w.round(), h.round())
@@ -1083,10 +1259,6 @@ impl App {
                     continue;
                 }
                 let current = *path == self.current_path;
-                if current {
-                    self.gfx.fill(local, self.s(12.0), rgb(t.ink, 0.07));
-                    self.gfx.stroke(local, self.s(12.0), rgb(t.ink, 0.28));
-                }
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
                 self.gfx.star(local.x + self.s(16.0), local.y + local.h / 2.0, self.s(7.0), rgb(0xF5B301, 1.0), true, self.s(1.2));
                 self.gfx.text(&name, Rect::new(local.x + self.s(30.0), local.y + self.s(4.0), local.w - self.s(40.0), self.s(22.0)), if current { Style::Bold } else { Style::Ui }, rgb(t.ink, 0.95));
@@ -1188,6 +1360,25 @@ impl App {
 
     pub fn present_fav_panel(&mut self) {
         let Some(layer) = self.fav_panel_layer() else { return };
+        let from_button = self.fav_panel.as_ref().is_some_and(|p| p.from_button);
+        if from_button {
+            // True single layer (build 16): morph frames present
+            // into the button's own glass surface inside fav_box.
+            // The star content layers fade out in the same commit;
+            // the star itself rides the morph icon crossfade.
+            let region = self.fav_panel.as_ref().map(|p| p.region).unwrap_or_default();
+            if let Some(s) = &mut self.fav_surface {
+                self.device_lost |= !self.gfx.present(s, &layer);
+                self.gfx.set(s, 0.0, 0.0, 1.0);
+            }
+            for surf in self.fav_star_surfaces.iter().flatten() {
+                self.gfx.layer_reset(surf, 0.0, 0.0, 0.0);
+            }
+            if let Some(v) = &self.fav_box {
+                self.gfx.fav_box_place(v, region.x, region.y, 1.0);
+            }
+            return;
+        }
         if let Some(s) = &mut self.fav_panel_surface {
             self.device_lost |= !self.gfx.present(s, &layer);
         }
@@ -1253,7 +1444,11 @@ impl App {
                 p.icon = icon;
             }
             self.fav_scroll = self.fav_scroll.clamp(0.0, self.fav_max_scroll());
-            if let Some(s) = &self.fav_panel_surface {
+            if from_button {
+                if let Some(v) = &self.fav_box {
+                    self.gfx.fav_box_place(v, region.x, region.y, 1.0);
+                }
+            } else if let Some(s) = &self.fav_panel_surface {
                 self.gfx.place(s, region.x, region.y, 1.0);
             }
         }

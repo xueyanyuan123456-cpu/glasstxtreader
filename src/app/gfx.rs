@@ -77,7 +77,7 @@ pub struct Gfx {
     pub scale: f32,
     /// Rectangle clips kept alive: dropping the clip object after
     /// SetClip let the native-scroll body leak over panel headers.
-    clips: RefCell<Vec<windows::Win32::Graphics::DirectComposition::IDCompositionRectangleClip>>,
+    clips: RefCell<Vec<(usize, windows::Win32::Graphics::DirectComposition::IDCompositionRectangleClip)>>,
 }
 
 impl Gfx {
@@ -331,14 +331,16 @@ impl Gfx {
                 let _ = clip.SetRight2(r.w);
                 let _ = clip.SetBottom2(r.h);
                 v.SetClip(&clip).ok()?;
-                // Keep the clip object alive (player holds its clip
-                // in the Panel struct); a dropped clip stopped
-                // clipping and body content painted over headers.
+                // Keep the clip alive per container (build 16):
+                // the old push+drain dropped clips still referenced
+                // by other containers once 64 notches had passed,
+                // so their content leaked outside the pane (settings
+                // body over the title). One slot per visual, replaced
+                // in place, never drained.
+                let key = v.as_raw() as usize;
                 let mut clips = self.clips.borrow_mut();
-                clips.push(clip);
-                if clips.len() > 64 {
-                    clips.drain(..32);
-                }
+                clips.retain(|(k, _)| *k != key);
+                clips.push((key, clip));
                 Some(())
             });
             if clipped.is_none() {

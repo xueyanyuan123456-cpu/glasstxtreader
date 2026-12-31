@@ -65,6 +65,10 @@ fn save(app: &mut App, path: &Path) {
     if let Some(l) = app.fav_panel_layer() {
         floats.push((l, app.fav_panel.as_ref().map(|p| p.region).unwrap_or_default()));
     }
+    app.sync_sel();
+    if let (Some(l), Some(r)) = (app.sel_layer.clone(), app.sel_cur) {
+        floats.push((l, r));
+    }
     if let Some(l) = app.menu_layer() {
         floats.push((l, app.menu.as_ref().map(|m| m.region).unwrap_or_default()));
     }
@@ -202,6 +206,24 @@ pub unsafe fn run(paths: PortablePaths, mut settings: Settings, args: &[PathBuf]
             save(a, &out.join(format!("{name}.bmp")));
         });
     }
+    // Settings scrolled down: theme cards must stay below the
+    // title strip, never paint into it (build 16 acceptance).
+    with(|a| {
+        a.menu = None;
+        a.search_open = false;
+        (a.width, a.height) = (1280.0, 820.0);
+        a.settings.page_theme = "white".into();
+        a.layers = None;
+        a.invalidate();
+        a.render();
+        a.open_settings();
+        a.settings_scroll = 420.0;
+        a.dirty_settings = true;
+        a.render();
+        save(a, &out.join("settings-scrolled.bmp"));
+        a.settings_scroll = 0.0;
+        a.close_settings();
+    });
     // Imported wallpaper (one of the screenshots above reused as a picture).
     with(|a| {
         a.menu = None;
