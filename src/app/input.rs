@@ -467,7 +467,7 @@ impl App {
         None
     }
 
-    fn mouse_down(&mut self, x: f32, y: f32) -> Option<Action> {
+    pub(crate) fn mouse_down(&mut self, x: f32, y: f32) -> Option<Action> {
         self.mouse = (x, y);
         if self.nav_running() {
             self.end_nav();
@@ -488,9 +488,13 @@ impl App {
             }
             return None;
         }
+        // Build 21: with the button page open, clicking the
+        // button's own spot closes the page like blank space;
+        // it must not toggle the favorite. hit_test already
+        // gives the button spot priority over the page rect.
         if self.button_fav()
-            && id != Id::FavButton
-            && !self.fav_panel.as_ref().is_some_and(|p| p.target.contains(x, y))
+            && (id == Id::FavButton
+                || !self.fav_panel.as_ref().is_some_and(|p| p.target.contains(x, y)))
         {
             self.close_favorites();
             return None;
@@ -567,7 +571,7 @@ impl App {
         None
     }
 
-    fn mouse_up(&mut self) -> Option<Action> {
+    pub(crate) fn mouse_up(&mut self) -> Option<Action> {
         if let Drag::FavButton(_, _, moved) = self.drag {
             self.drag = Drag::None;
             self.fav_hover = self.fav_rect().contains(self.mouse.0, self.mouse.1);

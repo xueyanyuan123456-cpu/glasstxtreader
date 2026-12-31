@@ -259,7 +259,15 @@ pub unsafe fn run(paths: PortablePaths, mut settings: Settings, args: &[PathBuf]
         save(a, &out.join("fav-expanded.bmp"));
         a.hover = Id::Nothing;
         a.sync_hover_glass();
-        a.close_favorites();
+        // Build 21 acceptance: clicking the button's own spot
+        // with the page open closes it like blank space and
+        // leaves the favorite state untouched.
+        let fav_before = a.favorites.count();
+        let btn = a.fav_rect();
+        a.mouse_down(btn.x + btn.w / 2.0, btn.y + btn.h / 2.0);
+        a.mouse_up();
+        assert!(!a.button_fav(), "button-spot click must close the page");
+        assert_eq!(a.favorites.count(), fav_before, "button-spot click must not toggle favorite");
         if let Some(p) = &mut a.fav_panel { p.motion.finish(); }
         a.step_fav(0.001);
         save(a, &out.join("fav-closed.bmp"));
