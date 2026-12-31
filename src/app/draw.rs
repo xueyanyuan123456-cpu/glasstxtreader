@@ -544,9 +544,9 @@ impl App {
             client: r.array(),
             shape: [0.0, 0.0, r.w, r.h],
             frame_radius_unit: [self.width, self.height, radius, self.scale],
-            look: [if t.dark { 0.35 } else { 0.0 }, 1.0, g.refraction, g.dispersion],
+            look: [if t.dark { 0.35 } else { 0.0 }, (g.frost + 0.4).min(1.0), g.refraction, g.dispersion],
             tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
-            extra: [g.vibrancy, g.rim, g.lens, 0.0],
+            extra: [g.vibrancy, g.rim, g.lens, g.edge_dim],
         };
         let _ = self.gfx.fx.draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Rest);
         self.gfx.over(&layer, || {
@@ -601,9 +601,9 @@ impl App {
             client: region.array(),
             shape: shape.array(),
             frame_radius_unit: [self.width, self.height, d / 2.0, self.scale],
-            look: [if t.dark { 0.35 } else { 0.0 }, 1.0, g.refraction, g.dispersion],
+            look: [if t.dark { 0.35 } else { 0.0 }, (g.frost + 0.4).min(1.0), g.refraction, g.dispersion],
             tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
-            extra: [g.vibrancy, g.rim, g.lens, 0.0],
+            extra: [g.vibrancy, g.rim, g.lens, g.edge_dim],
         };
         let _ = self.gfx.fx.draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Rest);
         self.gfx.over(&layer, || {
@@ -679,9 +679,9 @@ impl App {
             client: region.array(),
             shape: shape.array(),
             frame_radius_unit: [self.width, self.height, r, self.scale],
-            look: [if t.dark { 0.35 } else { 0.0 }, 1.0, g.refraction, g.dispersion],
+            look: [if t.dark { 0.35 } else { 0.0 }, (g.frost + 0.4).min(1.0), g.refraction, g.dispersion],
             tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
-            extra: [g.vibrancy, g.rim, g.lens, 0.0],
+            extra: [g.vibrancy, g.rim, g.lens, g.edge_dim],
         };
         let _ = self.gfx.fx.draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Rest);
         self.gfx.over(&layer, || {
@@ -885,9 +885,9 @@ impl App {
             client: region.array(),
             shape: [0.0; 4],
             frame_radius_unit: [self.width, self.height, f.popup_radius, self.scale],
-            look: [if t.dark { 0.35 } else { 0.0 }, 1.0, g.refraction, g.dispersion],
+            look: [if t.dark { 0.35 } else { 0.0 }, (g.frost + 0.4).min(1.0), g.refraction, g.dispersion],
             tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
-            extra: [g.vibrancy, g.rim, g.lens, 0.0],
+            extra: [g.vibrancy, g.rim, g.lens, g.edge_dim],
         };
         let morph = MorphParams {
             pop_box: f.popup.array(),

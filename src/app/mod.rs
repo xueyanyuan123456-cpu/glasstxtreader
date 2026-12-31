@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 10;
+pub const BUILD: u32 = 11;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -1064,7 +1064,7 @@ impl App {
         let a = &self.settings.anim;
         let (label, value, min, max, step) = match i {
             0 => ("不透明度", g.opacity, 0.0, 0.95, 0.01),
-            1 => ("磨砂", g.frost, 0.0, 0.6, 0.02),
+            1 => ("磨砂", g.frost, 0.0, 1.0, 0.02),
             2 => ("模糊半径", g.blur, 0.5, 12.0, 0.5),
             3 => ("折射", g.refraction, 0.0, 2.5, 0.05),
             4 => ("色散", g.dispersion, 0.0, 1.0, 0.05),
@@ -1078,6 +1078,7 @@ impl App {
             13 => ("正文卡片不透明度", self.settings.card_opacity, 0.3, 1.0, 0.02),
             14 => ("收藏按钮消隐延迟 秒", self.settings.fav_hide_delay, 0.01, 5.0, 0.01),
             15 => ("滚动距离 行/格", a.scroll_lines, 1.0, 10.0, 0.5),
+            16 => ("边缘压暗", g.edge_dim, 0.0, 0.3, 0.01),
             _ => ("正文宽度(字)", self.settings.text_width, 0.0, 90.0, 2.0),
         };
         let text = if i == 15 {
@@ -1117,12 +1118,13 @@ impl App {
             13 => self.settings.card_opacity = v,
             14 => self.settings.fav_hide_delay = v,
             15 => a.scroll_lines = v,
+            16 => g.edge_dim = v,
             _ => {
                 self.settings.text_width = v;
                 self.rebuild_rows();
             }
         }
-        if i < 9 || i == 13 {
+        if i < 9 || i == 13 || i == 16 {
             self.invalidate();
         } else {
             self.dirty_settings = true;

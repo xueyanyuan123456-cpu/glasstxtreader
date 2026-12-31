@@ -662,7 +662,9 @@ impl Gfx {
         // Floating panels sit over body text: more film and frost so
         // their labels stay readable.
         let opacity = if floating { (g.opacity + 0.30).min(0.92) } else { g.opacity };
-        let frost = if floating { 1.0 } else { g.frost };
+        // Floating glass follows the slider too, with a readability
+        // floor: frost 0.6 (default) still gives full frost, 0 -> 0.4.
+        let frost = if floating { (g.frost + 0.4).min(1.0) } else { g.frost };
         let tint = if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] };
         GlassParams {
             client: rect.array(),
@@ -670,7 +672,7 @@ impl Gfx {
             frame_radius_unit: [frame.0, frame.1, radius, self.scale],
             look: [if t.dark { 0.35 } else { 0.0 }, frost, g.refraction, g.dispersion],
             tint,
-            extra: [g.vibrancy, g.rim, g.lens, 0.0],
+            extra: [g.vibrancy, g.rim, g.lens, g.edge_dim],
         }
     }
 

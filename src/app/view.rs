@@ -260,6 +260,7 @@ impl App {
         for i in 0..9 {
             slider(&mut body, &mut y, i);
         }
+        slider(&mut body, &mut y, 16);
         section(&mut body, &mut y, "动画");
         let a = self.settings.anim;
         let half = (inner - sp) / 2.0;

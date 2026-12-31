@@ -7,7 +7,7 @@ cbuffer Glass : register(b0) {
     float4 frame_radius_unit; // window w, h, corner radius, DPI scale
     float4 look;              // darkness 0..1, frost 0..1, refraction, dispersion
     float4 tint;              // rgb, amount
-    float4 extra;             // vibrancy, rim light, lens band (px @1x), 0
+    float4 extra;             // vibrancy, rim light, lens band (px @1x), edge dim
 };
 cbuffer Morph : register(b1) {
     float4 pop_box;      // popup x, y, w, h in overlay px
@@ -59,7 +59,7 @@ float4 shade(float2 p, float d, float2 n, float extent) {
     float tw, th;
     backdrop.GetDimensions(tw, th);
     float2 texel = frame_radius_unit.xy / float2(tw, th);
-    float blur = saturate(look.y / 0.6) * (1.0 - 0.75 * e);
+    float blur = saturate(look.y) * (1.0 - 0.75 * e);
     float3 g = sample_video(q, blur);
     // Dispersion: red bends a little less than green, blue more.
     float2 spread = bend * (0.45 * look.w);
@@ -77,7 +77,7 @@ float4 shade(float2 p, float d, float2 n, float extent) {
     g = lerp(g, float3(0.0902, 0.0941, 0.1098), saturate(look.x * 0.22));
     g = lerp(g, tint.rgb, tint.a);
     // Edge darkening, then directional rim light (upper left strongest).
-    g *= 1.0 - 0.1 * e * e;
+    g *= 1.0 - extra.w * e * e;
     float f = dot(n, float2(-0.6, -0.8));
     float lit = 0.25 + 0.75 * pow(max(f, 0.0), 2) + 0.45 * pow(max(-f, 0.0), 2);
     float rim = exp(-2.0 * (d + 0.8) * (d + 0.8));

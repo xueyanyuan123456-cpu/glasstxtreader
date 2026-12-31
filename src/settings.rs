@@ -125,12 +125,14 @@ pub struct Glass {
     pub dispersion: f32,
     pub vibrancy: f32,
     pub rim: f32,
+    /// Edge darkening strength 0..0.3 (0 = no dark rim).
+    pub edge_dim: f32,
     pub lens: f32,
     pub radius: f32,
 }
 impl Default for Glass {
     fn default() -> Self {
-        Self { opacity: 0.38, frost: 0.6, blur: 3.0, refraction: 1.0, dispersion: 0.2, vibrancy: 1.35, rim: 1.0, lens: 40.0, radius: 24.0 }
+        Self { opacity: 0.38, frost: 0.6, blur: 3.0, refraction: 1.0, dispersion: 0.2, vibrancy: 1.35, rim: 1.0, edge_dim: 0.1, lens: 40.0, radius: 24.0 }
     }
 }
 
@@ -216,6 +218,8 @@ impl Settings {
         g.opacity = g.opacity.clamp(0.0, 0.95);
         g.radius = g.radius.clamp(0.0, 40.0);
         g.lens = g.lens.clamp(4.0, 80.0);
+        g.frost = g.frost.clamp(0.0, 1.0);
+        g.edge_dim = g.edge_dim.clamp(0.0, 0.3);
         s.anim.duration = s.anim.duration.clamp(0.1, 0.8);
         s.anim.damping = s.anim.damping.clamp(0.4, 1.0);
         s.anim.scroll_speed = s.anim.scroll_speed.clamp(6.0, 60.0);
