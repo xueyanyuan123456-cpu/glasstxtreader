@@ -24,13 +24,24 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 19;
+pub const BUILD: u32 = 20;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
 pub const TIMER_SEARCH: usize = 2;
 pub const TIMER_PROGRESS: usize = 3;
 pub const TIMER_TOAST: usize = 4;
+
+/// Favorites state (build 20): the sidebar page replaces the file
+/// list, the button page is a floating overlay beside the button
+/// while the file list stays. One bool for both made the button
+/// page suppress the left hover, selected marker and entry.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FavState {
+    Closed,
+    Sidebar,
+    Button,
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Id {
@@ -366,7 +377,7 @@ pub struct App {
     /// Mouse actually on the button body: highlight only.
     pub fav_hover: bool,
     pub fav_last_active: Instant,
-    pub fav_open: bool,
+    pub fav_state: FavState,
     pub fav_entry: f32,
     pub fav_panel: Option<motion::FavPanel>,
     pub fav_scroll: f32,
@@ -518,11 +529,26 @@ impl App {
             fav_wake_spent: false,
             fav_hover: false,
             fav_last_active: Instant::now(),
-            fav_open: false,
+            fav_state: FavState::Closed,
             fav_entry: 0.0,
             fav_panel: None,
             fav_scroll: 0.0,
         }
+    }
+
+    /// Any favorites page open (either kind).
+    pub fn fav_open(&self) -> bool {
+        self.fav_state != FavState::Closed
+    }
+
+    /// Sidebar favorites mode: the page replaces the file list.
+    pub fn sidebar_fav(&self) -> bool {
+        self.fav_state == FavState::Sidebar
+    }
+
+    /// Button favorites page: floating overlay, file list stays.
+    pub fn button_fav(&self) -> bool {
+        self.fav_state == FavState::Button
     }
 
     /// Layout changed: everything is redrawn.

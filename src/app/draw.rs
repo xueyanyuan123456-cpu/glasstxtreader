@@ -2,7 +2,7 @@
 
 use super::gfx::{rgb, wide, Style};
 use super::view::{Kind, Panel, Widget, ROW_H};
-use super::{App, Id, Layers, Menu, MenuKind};
+use super::{App, FavState, Id, Layers, Menu, MenuKind};
 use crate::glass::renderer::{Backdrop, GlassParams, MorphParams, Pass};
 use crate::glass::spring::{Geometry, Motion, Rect};
 use crate::theme::{self, Theme};
@@ -148,7 +148,7 @@ impl App {
         let m = self.main_layout();
         match self.hover {
             Id::FileRow(i) => {
-                if self.fav_open || m.sidebar.is_none() {
+                if self.sidebar_fav() || m.sidebar.is_none() {
                     return None;
                 }
                 // Same-row merge: the selected glass marker owns the
@@ -161,7 +161,7 @@ impl App {
                 (r.y + r.h > m.list.y && r.y < m.list.y + m.list.h).then_some((r, self.s(12.0)))
             }
             Id::FavRow(i) => {
-                if !self.fav_open {
+                if !self.fav_open() {
                     return None;
                 }
                 if self.favorites.list().get(i).is_some_and(|p| *p == self.current_path) {
@@ -375,7 +375,7 @@ impl App {
     /// Current-row rect for the glass marker, or None when there is
     /// no visible current row (build 16).
     pub fn sel_target(&self) -> Option<Rect> {
-        if self.fav_open {
+        if self.sidebar_fav() {
             let p = self.fav_panel.as_ref()?;
             if !p.motion.settled() {
                 return None;
@@ -462,7 +462,7 @@ impl App {
         self.gfx.over(&layer, || {
             self.gfx.stroke(Rect::new(0.6, 0.6, r.w - 1.2, r.h - 1.2), self.s(11.4),
                 rgb(0xFFFFFF, if t.dark { 0.35 } else { 0.85 }));
-            if self.fav_open {
+            if self.sidebar_fav() {
                 if let Some(path) = self.favorites.list().iter().find(|x| **x == self.current_path) {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
                     let parent = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
@@ -948,7 +948,10 @@ impl App {
     pub fn fav_entry_layer(&self) -> Option<(crate::glass::renderer::Layer, Rect)> {
         // Hidden while open AND while the closing morph is still
         // shrinking into it; drop_fav_panel reveals it aligned.
-        if self.fav_open || self.fav_panel.is_some() || self.fav_entry <= 0.003 {
+        if self.sidebar_fav()
+            || self.fav_panel.as_ref().is_some_and(|p| !p.from_button)
+            || self.fav_entry <= 0.003
+        {
             return None;
         }
         let r = self.fav_entry_rect()?;
@@ -1284,7 +1287,7 @@ impl App {
             self.gfx.unclip();
             // Entry stays fixed at the bottom while favorites are
             // open; omitted while closing so it never doubles.
-            if self.fav_open && !panel.from_button {
+            if self.sidebar_fav() && !panel.from_button {
                 if let Some(e) = self.fav_entry_rect() {
                 let local = Rect::new(e.x - panel.target.x, e.y - panel.target.y, e.w, e.h);
                 let radius = self.s(self.settings.glass.radius).min(local.h / 2.0);
@@ -1426,7 +1429,7 @@ impl App {
             (self.fav_button_target(), self.fav_rect())
         } else {
             let (Some(sb), Some(entry)) = (self.main_layout().sidebar, self.fav_entry_rect()) else {
-                self.fav_open = false;
+                self.fav_state = FavState::Closed;
                 self.drop_fav_panel();
                 return;
             };
@@ -1448,7 +1451,7 @@ impl App {
                 self.gfx.gpu.layer(sb.w as u32, sb.h as u32),
                 self.gfx.gpu.layer(entry.w as u32, entry.h as u32),
             ) else {
-                self.fav_open = false;
+                self.fav_state = FavState::Closed;
                 self.drop_fav_panel();
                 return;
             };

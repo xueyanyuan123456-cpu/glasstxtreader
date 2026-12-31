@@ -63,6 +63,9 @@ fn save(app: &mut App, path: &Path) {
     if let Some(l) = app.fav_panel_layer() {
         floats.push((l, app.fav_panel.as_ref().map(|p| p.region).unwrap_or_default()));
     }
+    if let (Some(l), Some(r)) = (app.hover_layer.clone(), app.hover_cur) {
+        floats.push((l, r));
+    }
     app.sync_sel();
     if let (Some(l), Some(r)) = (app.sel_layer.clone(), app.sel_cur) {
         floats.push((l, r));
@@ -241,7 +244,21 @@ pub unsafe fn run(paths: PortablePaths, mut settings: Settings, args: &[PathBuf]
         a.paint_fav_icon();
         a.paint_fav_content();
         a.present_fav_panel();
+        // Build 20 acceptance: with the button page open, the left
+        // file-row hover, selected marker and sidebar entry all
+        // stay alive (state split, no fav_open conflation).
+        if let Some(i) = a.entries.iter().position(|e| !e.is_dir && e.path != a.current_path) {
+            a.hover = Id::FileRow(i);
+            a.hover_id = None;
+            a.hover_to = None;
+            a.hover_cur = None;
+            a.sync_hover_glass();
+            a.step_hover(1.0);
+        }
+        a.fav_entry = 1.0;
         save(a, &out.join("fav-expanded.bmp"));
+        a.hover = Id::Nothing;
+        a.sync_hover_glass();
         a.close_favorites();
         if let Some(p) = &mut a.fav_panel { p.motion.finish(); }
         a.step_fav(0.001);

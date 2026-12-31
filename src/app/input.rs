@@ -48,7 +48,7 @@ impl App {
         self.menu = None;
         self.hide_menu = false;
         self.fav_panel = None;
-        self.fav_open = false;
+        self.fav_state = FavState::Closed;
         self.toast = None;
         self.panes_hidden = [true; 4];
         self.fav_anim_until = None;
@@ -217,9 +217,11 @@ impl App {
         if self.fav_visible && self.fav_rect().contains(x, y) {
             return Id::FavButton;
         }
-        if self.fav_open {
-            let from_button = self.fav_panel.as_ref().is_some_and(|p| p.from_button);
-            if !from_button {
+        if self.fav_open() {
+            // Sidebar page: the fixed entry at its bottom closes it.
+            // Button page: the page wins where it overlaps, the
+            // sidebar entry stays live everywhere else (build 20).
+            if self.sidebar_fav() {
                 if let Some(e) = self.fav_entry_rect() {
                     if e.contains(x, y) {
                         return Id::FavEntry;
@@ -234,6 +236,13 @@ impl App {
             let target = self.fav_panel.as_ref().map(|p| p.target);
             if target.is_some_and(|t| t.contains(x, y)) {
                 return Id::Panel;
+            }
+            if self.button_fav() && self.fav_entry > 0.5 {
+                if let Some(e) = self.fav_entry_rect() {
+                    if e.contains(x, y) {
+                        return Id::FavEntry;
+                    }
+                }
             }
         } else if self.fav_entry > 0.5 {
             if let Some(e) = self.fav_entry_rect() {
@@ -425,9 +434,15 @@ impl App {
             }
             Id::ResetLook => self.reset_look(),
             Id::FavEntry => {
-                if self.fav_open {
+                if self.sidebar_fav() {
                     self.close_favorites();
                 } else {
+                    if self.button_fav() {
+                        // Entry clicked while the button page floats:
+                        // drop it at once, sidebar page takes over.
+                        self.fav_state = FavState::Closed;
+                        self.drop_fav_panel();
+                    }
                     self.open_favorites();
                 }
             }
@@ -473,8 +488,7 @@ impl App {
             }
             return None;
         }
-        if self.fav_open
-            && self.fav_panel.as_ref().is_some_and(|p| p.from_button)
+        if self.button_fav()
             && id != Id::FavButton
             && !self.fav_panel.as_ref().is_some_and(|p| p.target.contains(x, y))
         {
@@ -700,8 +714,8 @@ impl App {
         if id != self.hover {
             self.hover = id;
             self.dirty_fav_entry = true;
-            if self.fav_open {
-                self.dirty_fav_panel = self.fav_panel.is_some();
+            if self.fav_panel.is_some() {
+                self.dirty_fav_panel = true;
             }
             if self.menu.is_some() {
                 self.dirty_menu = true;
@@ -736,7 +750,7 @@ impl App {
                 self.search_scroll = (self.search_scroll - step).clamp(0.0, p.max_scroll);
                 self.dirty_search = true;
             }
-        } else if self.fav_open && self.fav_panel.as_ref().is_some_and(|p| p.target.contains(x, y)) {
+        } else if self.fav_open() && self.fav_panel.as_ref().is_some_and(|p| p.target.contains(x, y)) {
             self.fav_scroll = (self.fav_scroll - step).clamp(0.0, self.fav_max_scroll());
             self.dirty_fav_panel = self.fav_panel.is_some();
         } else if ctrl {
@@ -778,7 +792,7 @@ impl App {
                 self.close_settings();
             } else if self.search_open {
                 self.collapse_search();
-            } else if self.fav_open {
+            } else if self.fav_open() {
                 self.close_favorites();
             } else {
                 self.autoscroll = None;
@@ -1154,14 +1168,14 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 // favorites page out of the button; again (or
                 // outside) closes it back into the button.
                 if a.fav_visible && a.fav_rect().contains(x, y) {
-                    if a.fav_open && a.fav_panel.as_ref().is_some_and(|p| p.from_button) {
+                    if a.button_fav() {
                         a.close_favorites();
-                    } else if !a.fav_open {
+                    } else if !a.fav_open() {
                         a.open_favorites_button();
                     }
                     return;
                 }
-                if a.fav_open && a.fav_panel.as_ref().is_some_and(|p| p.from_button && !p.target.contains(x, y)) {
+                if a.button_fav() && a.fav_panel.as_ref().is_some_and(|p| !p.target.contains(x, y)) {
                     a.close_favorites();
                     return;
                 }

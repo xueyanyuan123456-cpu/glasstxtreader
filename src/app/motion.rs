@@ -2,7 +2,7 @@
 //! scrolling. The app renders each picture once; no per-frame redraw.
 
 use super::gfx::{Surface, Style};
-use super::{App, Id};
+use super::{App, FavState, Id};
 use crate::glass::renderer::Layer;
 use crate::glass::spring::Rect;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -726,7 +726,7 @@ impl App {
         // starts the hide delay at once. The show-animation lock no
         // longer blocks hiding: hide interrupts show.
         self.settings.fav_pinned
-            || self.fav_open
+            || self.fav_open()
             || self.fav_hover
             || (!self.fav_visible && self.fav_wake && !self.fav_wake_spent)
             || matches!(self.drag, super::Drag::FavButton(..))
@@ -1051,7 +1051,7 @@ impl App {
     }
 
     pub fn open_favorites(&mut self) {
-        if self.fav_open {
+        if self.fav_open() {
             return;
         }
         let Some(sb) = self.main_layout().sidebar else { return };
@@ -1072,7 +1072,7 @@ impl App {
         if !a.enabled || !a.morph_menu {
             motion.finish();
         }
-        self.fav_open = true;
+        self.fav_state = FavState::Sidebar;
         self.dirty_fav_entry = true;
         self.fav_panel = Some(FavPanel { from_button: false, motion, region, target: sb, pivot: entry, content, icon });
         self.paint_fav_icon();
@@ -1088,7 +1088,7 @@ impl App {
     /// Right-click on the favorite button: the same neck morph
     /// and favorites page, grown out of the button itself.
     pub fn open_favorites_button(&mut self) {
-        if self.fav_open {
+        if self.fav_open() {
             return;
         }
         let btn = self.fav_rect();
@@ -1108,7 +1108,7 @@ impl App {
         if !a.enabled || !a.morph_menu {
             motion.finish();
         }
-        self.fav_open = true;
+        self.fav_state = FavState::Button;
         self.fav_panel = Some(FavPanel { from_button: true, motion, region, target, pivot: btn, content, icon });
         // True single layer (build 16): the button's own glass
         // surface morphs into the page beside the button; no
@@ -1121,10 +1121,10 @@ impl App {
     }
 
     pub fn close_favorites(&mut self) {
-        if !self.fav_open {
+        if !self.fav_open() {
             return;
         }
-        self.fav_open = false;
+        self.fav_state = FavState::Closed;
         // Native single layer: the page morphs back into the
         // button; resident layers return only at drop (landed).
         // Return to the folder of the currently open file
@@ -1156,7 +1156,7 @@ impl App {
     pub fn drop_fav_panel(&mut self) {
         let from_button = self.fav_panel.as_ref().is_some_and(|p| p.from_button);
         if self.fav_panel.take().is_some() {
-            if from_button && !self.fav_open {
+            if from_button && !self.fav_open() {
                 // Morph landed back on the button (build 17): repaint
                 // the resting button synchronously in this same turn
                 // instead of dirty-flagging it for the next render,
