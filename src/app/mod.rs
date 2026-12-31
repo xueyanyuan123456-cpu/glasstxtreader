@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 14;
+pub const BUILD: u32 = 15;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -236,6 +236,7 @@ pub struct App {
     /// Liquid-glass hover block (player menu hover), one layer.
     pub hover_surface: Option<Surface>,
     pub hover_to: Option<crate::glass::spring::Rect>,
+    pub hover_id: Option<Id>,
     /// Current hover block rect/radius/alpha, ticker-driven so the
     /// glass resamples the backdrop at its live position (build 14).
     pub hover_cur: Option<crate::glass::spring::Rect>,
@@ -413,6 +414,7 @@ impl App {
             toast_surface: None,
             hover_surface: None,
             hover_to: None,
+            hover_id: None,
             hover_cur: None,
             hover_radius: 0.0,
             hover_alpha: 0.0,

@@ -1126,12 +1126,10 @@ impl App {
         }
         self.fav_open = true;
         self.fav_panel = Some(FavPanel { from_button: true, motion, region, target, pivot: btn, content, icon });
-        // Button yields beside the page and fades out; it is not
-        // covered by the page (build 14).
-        if let Some(v) = &self.fav_box {
-            let dx = self.fav_yield_dx();
-            self.gfx.fav_box_yield(v, btn.x - btn.w / 2.0, btn.y - btn.h / 2.0, dx, true, &a);
-        }
+        // Native single layer (build 15): the morph glass starts
+        // exactly on the button; resident button layers hide in
+        // the same commit, star content rides the morph icon.
+        self.dirty_fav = true;
         self.paint_fav_icon();
         self.paint_fav_content();
         self.present_fav_panel();
@@ -1147,15 +1145,8 @@ impl App {
             return;
         }
         self.fav_open = false;
-        // Button page: button slides back in as the page shrinks.
-        if self.fav_panel.as_ref().is_some_and(|p| p.from_button) {
-            let btn = self.fav_rect();
-            let a = self.settings.anim;
-            if let Some(v) = &self.fav_box {
-                let dx = self.fav_yield_dx();
-                self.gfx.fav_box_yield(v, btn.x - btn.w / 2.0, btn.y - btn.h / 2.0, dx, false, &a);
-            }
-        }
+        // Native single layer: the page morphs back into the
+        // button; resident layers return only at drop (landed).
         // Return to the folder of the currently open file
         // (sidebar entry only; the button page is an overlay).
         if self.fav_panel.as_ref().is_none_or(|p| !p.from_button) {
@@ -1186,7 +1177,9 @@ impl App {
         let from_button = self.fav_panel.as_ref().is_some_and(|p| p.from_button);
         if self.fav_panel.take().is_some() {
             if from_button && !self.fav_open {
-                // Never strand the button yielded/invisible.
+                // Morph landed on the button: resident layers take
+                // over the same spot in the same commit.
+                self.dirty_fav = true;
                 let btn = self.fav_rect();
                 if let Some(v) = &self.fav_box {
                     self.gfx.fav_box_place(v, btn.x - btn.w / 2.0, btn.y - btn.h / 2.0,

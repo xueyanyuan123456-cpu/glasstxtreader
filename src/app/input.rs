@@ -127,6 +127,7 @@ impl App {
         self.toast_surface = self.gfx.surface(2, 2);
         self.hover_surface = self.gfx.surface(2, 2);
         self.hover_to = None;
+        self.hover_id = None;
         self.hover_cur = None;
         self.hover_alpha = 0.0;
         self.hover_layer = None;

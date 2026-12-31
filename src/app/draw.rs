@@ -202,9 +202,18 @@ impl App {
             Some((r, rad)) => (Some(r), rad),
             None => (None, self.hover_radius),
         };
-        if to == self.hover_to && (to.is_none() || radius == self.hover_radius) {
+        // Discrete snap (build 15): the block sticks to the hovered
+        // option; moving inside the same option never retargets it,
+        // only switching options does.
+        let id = to.map(|_| self.hover);
+        if id == self.hover_id && to.is_some() {
             return;
         }
+        if to == self.hover_to && (to.is_none() || radius == self.hover_radius) {
+            self.hover_id = id;
+            return;
+        }
+        self.hover_id = id;
         self.hover_to = to;
         self.hover_radius = radius;
         if !self.settings.anim.enabled {
@@ -246,7 +255,9 @@ impl App {
         match (self.hover_cur, self.hover_to) {
             (Some(c), Some(t)) => {
                 let lerp = |a: f32, b: f32| a + (b - a) * k;
-                let mut n = Rect::new(lerp(c.x, t.x), lerp(c.y, t.y), lerp(c.w, t.w), lerp(c.h, t.h));
+                // Snap x/size to the option instantly; only the row
+                // switch (y) springs, so it never trails the mouse.
+                let mut n = Rect::new(t.x, lerp(c.y, t.y), t.w, t.h);
                 if (n.x - t.x).abs() <= 0.5 && (n.y - t.y).abs() <= 0.5
                     && (n.w - t.w).abs() <= 0.5 && (n.h - t.h).abs() <= 0.5 {
                     n = t;
@@ -460,8 +471,10 @@ impl App {
             let current = !e.is_dir && e.path == self.current_path;
             let radius = self.s(12.0);
             if current {
-                gfx.fill(r, radius, rgb(t.accent, 0.22));
-                gfx.stroke(r, radius, rgb(t.accent, 0.55));
+                // No blue selected fill (build 15): bold title plus a
+                // neutral ink wash/stroke, never accent colour.
+                gfx.fill(r, radius, rgb(t.ink, 0.07));
+                gfx.stroke(r, radius, rgb(t.ink, 0.28));
             } else if e.is_dir {
                 gfx.fill(r, radius, rgb(t.ink, 0.045));
             }
@@ -643,6 +656,13 @@ impl App {
         let strip = Rect::new(p.rect.x, p.rect.y, p.rect.w, hh);
         self.gfx.glass(&layer, &l.scene_back, strip, g.radius, &g, self.theme(), true, (self.width, self.height));
         self.gfx.over(&layer, || {
+            // Opaque backing (build 15): a transparent glass strip
+            // cannot occlude scrolling body content beneath it, so
+            // rows showed through into the title. Card-colour fill
+            // under the title widgets blocks them physically; the
+            // glass rim above keeps the material read.
+            let t = self.theme();
+            self.gfx.fill(Rect::new(0.0, 0.0, p.rect.w, hh + g.radius), g.radius, rgb(t.card, 0.96));
             for w in p.widgets.iter().filter(|w| w.r.y + w.r.h <= p.body.y) {
                 self.draw_widget(w, settings);
             }
@@ -973,9 +993,14 @@ impl App {
                     self.gfx.fav_box_animate(v, region.x, region.y, region.w, false, rise, &a);
                 }
                 None => {
-                    let yielded = self.fav_open
-                        && self.fav_panel.as_ref().is_some_and(|p| p.from_button);
-                    if !locked && !yielded {
+                    // Native single layer: while the button page
+                    // morph exists the button IS that glass, so the
+                    // resident button layers stay hidden; they return
+                    // only when the morph lands back on the button.
+                    let morphed = self.fav_panel.as_ref().is_some_and(|p| p.from_button);
+                    if morphed {
+                        self.gfx.fav_box_place(v, region.x, region.y, 0.0);
+                    } else if !locked {
                         self.gfx.fav_box_place(v, region.x, region.y, if visible { 1.0 } else { 0.0 });
                     }
                 }
@@ -983,37 +1008,20 @@ impl App {
         }
     }
 
-    /// Favorites page rect when grown from the button: beside
-    /// the button toward the window inside, never covering it
-    /// (build 14; the button yields outward and fades).
+    /// Favorites page rect grown from the button (build 15,
+    /// native single layer): the page contains the button's own
+    /// spot, so the one glass morphs button -> page in place.
+    /// No beside-page, no yield, no second layer to overlap.
     pub fn fav_button_target(&self) -> Rect {
         let btn = self.fav_rect();
         let m = self.s(12.0);
-        let gap = self.s(14.0);
         let w = self.s(380.0).min((self.width - m * 2.0).max(self.s(200.0)));
         let h = self.s(540.0).min((self.height - m * 2.0).max(self.s(240.0)));
-        let x = if btn.x + btn.w / 2.0 > self.width / 2.0 {
-            btn.x - gap - w
-        } else {
-            btn.x + btn.w + gap
-        };
-        let x = x.clamp(m, (self.width - w - m).max(m));
-        let y = (btn.y + btn.h - h).clamp(m, (self.height - h - m).max(m));
+        let x = if btn.x + btn.w / 2.0 > self.width / 2.0 { btn.x + btn.w - w } else { btn.x };
+        let y = if btn.y + btn.h / 2.0 > self.height / 2.0 { btn.y + btn.h - h } else { btn.y };
+        let x = x.clamp(m.min((self.width - w).max(0.0)), (self.width - w - m).max(m.min((self.width - w).max(0.0))));
+        let y = y.clamp(m.min((self.height - h).max(0.0)), (self.height - h - m).max(m.min((self.height - h).max(0.0))));
         Rect::new(x.round(), y.round(), w.round(), h.round())
-    }
-
-    /// Sideways yield offset for the button while its page is
-    /// open: away from the page, clamped inside the window.
-    pub fn fav_yield_dx(&self) -> f32 {
-        let btn = self.fav_rect();
-        let target = self.fav_button_target();
-        let shift = btn.w * 0.9;
-        if target.x + target.w <= btn.x {
-            // Page on the left: button yields right.
-            shift.min((self.width - (btn.x + btn.w)).max(0.0))
-        } else {
-            -shift.min(btn.x.max(0.0))
-        }
     }
 
     pub fn paint_fav_icon(&self) {
@@ -1076,12 +1084,12 @@ impl App {
                 }
                 let current = *path == self.current_path;
                 if current {
-                    self.gfx.fill(local, self.s(12.0), rgb(t.accent, 0.22));
-                    self.gfx.stroke(local, self.s(12.0), rgb(t.accent, 0.55));
+                    self.gfx.fill(local, self.s(12.0), rgb(t.ink, 0.07));
+                    self.gfx.stroke(local, self.s(12.0), rgb(t.ink, 0.28));
                 }
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
                 self.gfx.star(local.x + self.s(16.0), local.y + local.h / 2.0, self.s(7.0), rgb(0xF5B301, 1.0), true, self.s(1.2));
-                self.gfx.text(&name, Rect::new(local.x + self.s(30.0), local.y + self.s(4.0), local.w - self.s(40.0), self.s(22.0)), Style::Ui, rgb(t.ink, 0.95));
+                self.gfx.text(&name, Rect::new(local.x + self.s(30.0), local.y + self.s(4.0), local.w - self.s(40.0), self.s(22.0)), if current { Style::Bold } else { Style::Ui }, rgb(t.ink, 0.95));
                 let parent = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
                 self.gfx.text(&parent, Rect::new(local.x + self.s(30.0), local.y + self.s(26.0), local.w - self.s(40.0), self.s(18.0)), Style::Small, rgb(t.ink, 0.55));
             }

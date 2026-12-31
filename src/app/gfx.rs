@@ -571,29 +571,6 @@ impl Gfx {
         self.commit();
     }
 
-    /// Favorite button yields beside its favorites page: slide
-    /// sideways away from the page and fade out (or slide back in).
-    pub fn fav_box_yield(&self, v: &IDCompositionVisual2, x: f32, y: f32, dx: f32, out: bool, a: &Anim) {
-        let Some(dev) = self.device2() else { return };
-        let run = || -> Result<()> {
-            unsafe {
-                v.SetTransform(None::<&IDCompositionTransform>)?;
-                if !a.enabled {
-                    v.SetOffsetX2(x + if out { dx } else { 0.0 })?;
-                    v.SetOffsetY2(y)?;
-                    v.cast::<IDCompositionVisual3>()?.SetOpacity2(if out { 0.0 } else { 1.0 })?;
-                    return dev.Commit();
-                }
-                let (x0, x1, o0, o1) = if out { (x, x + dx, 1.0, 0.0) } else { (x + dx, x, 0.0, 1.0) };
-                v.SetOffsetX(&self.spring(x0, x1, a.duration, a.damping)?)?;
-                v.SetOffsetY2(y)?;
-                v.cast::<IDCompositionVisual3>()?.SetOpacity(&self.spring(o0, o1, a.duration, 1.0)?)?;
-                dev.Commit()
-            }
-        };
-        let _ = run();
-    }
-
     /// Static position and opacity without committing (for atomic swaps).
     pub fn set(&self, s: &Surface, x: f32, y: f32, opacity: f32) {
         s.pos.set((x, y));
