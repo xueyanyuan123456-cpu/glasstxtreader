@@ -252,6 +252,28 @@ impl Gfx {
         };
         let _ = run();
     }
+    pub fn star_scaled(&self, cx: f32, cy: f32, r: f32, kx: f32, ky: f32, c: D2D1_COLOR_F, filled: bool, width: f32) {
+        let Some(b) = self.brush(c) else { return };
+        let dc = &self.gpu.d2d;
+        let run = || -> Result<()> {
+            unsafe {
+                let factory: ID2D1Factory1 = dc.GetFactory()?.cast()?;
+                let geo = factory.CreatePathGeometry()?;
+                let sink = geo.Open()?;
+                for i in 0..10 {
+                    let rad = if i % 2 == 0 { r } else { r * 0.45 };
+                    let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                    let pt = Vector2 { X: cx + rad * kx * a.cos(), Y: cy + rad * ky * a.sin() };
+                    if i == 0 { sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_FILLED); } else { sink.AddLine(pt); }
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()?;
+                if filled { dc.FillGeometry(&geo, &b, None); } else { dc.DrawGeometry(&geo, &b, width, None); }
+                Ok(())
+            }
+        };
+        let _ = run();
+    }
     pub fn ring(&self, cx: f32, cy: f32, r: f32, c: D2D1_COLOR_F, width: f32) {
         if let Some(b) = self.brush(c) {
             let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
@@ -529,7 +551,7 @@ impl Gfx {
 
     /// Favorite button container show/hide: spring scale + opacity +
     /// rise on the parent visual, children keep their own animations.
-    pub fn fav_box_animate(&self, v: &IDCompositionVisual2, x: f32, y: f32, side: f32, show: bool, rise: f32, a: &Anim) {
+    pub fn fav_box_animate(&self, v: &IDCompositionVisual2, x: f32, y: f32, cx: f32, cy: f32, show: bool, rise: f32, a: &Anim) {
         let Some(dev) = self.device2() else { return };
         let run = || -> Result<()> {
             unsafe {
@@ -548,8 +570,8 @@ impl Gfx {
                 let y1 = if show { y } else { y + rise };
                 v.SetOffsetY(&self.spring(y0, y1, a.duration, a.damping)?)?;
                 let t = dev.CreateScaleTransform()?;
-                t.SetCenterX2(side / 2.0)?;
-                t.SetCenterY2(side / 2.0)?;
+                t.SetCenterX2(cx)?;
+                t.SetCenterY2(cy)?;
                 t.SetScaleX(&self.spring(s0, s1, a.duration, a.damping)?)?;
                 t.SetScaleY(&self.spring(s0, s1, a.duration, a.damping)?)?;
                 v.SetTransform(&t)?;

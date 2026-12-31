@@ -98,15 +98,11 @@ impl App {
             self.panes.list = [self.gfx.surface_in(b), self.gfx.surface_in(b)];
         }
         self.press_surface = self.gfx.surface(2, 2);
-        // Favorite button container: glass, then yellow/white/ring
-        // transition layers above it (player stacking).
+        // Favorite button: ONE fixed-region glass surface (build
+        // 19); star and page live in the same layer, no overlay.
         self.fav_box = self.gfx.container();
         if let Some(b) = &self.fav_box {
             self.fav_surface = self.gfx.surface_in(b);
-            self.fav_star_surfaces = [self.gfx.surface_in(b), self.gfx.surface_in(b), self.gfx.surface_in(b)];
-            for surf in self.fav_star_surfaces.iter().flatten() {
-                self.gfx.layer_reset(surf, 0.0, 0.0, 0.0);
-            }
         }
         self.fav_entry_surface = self.gfx.surface(2, 2);
         self.fav_panel_surface = self.gfx.surface(2, 2);

@@ -52,14 +52,9 @@ fn save(app: &mut App, path: &Path) {
         // Header strip composited above body, as on screen.
         floats.extend(app.panel_header_layer(true, &p).map(|l| (l, Rect::new(p.rect.x, p.rect.y, p.rect.w, p.body.y))));
     }
-    if let Some((l, r)) = app.fav_layer() {
-        // Resident star layer on top of the glass (build 8: the
-        // resting glyph no longer lives in the glass layer).
-        let side = r.w;
-        floats.push((l, r));
-        let kind = if app.fav_is_current() { 0 } else { 1 };
-        if let Some(star) = app.fav_star_layer(kind, side) {
-            floats.push((star, r));
+    if app.fav_panel.as_ref().is_none_or(|p| !p.from_button) {
+        if let Some((l, r)) = app.fav_layer() {
+            floats.push((l, r));
         }
     }
     if let Some((l, r)) = app.fav_entry_layer() {
@@ -226,6 +221,31 @@ pub unsafe fn run(paths: PortablePaths, mut settings: Settings, args: &[PathBuf]
         save(a, &out.join("settings-scrolled.bmp"));
         a.settings_scroll = 0.0;
         a.close_settings();
+    });
+    // Favorite glass three states (build 19): resting button,
+    // right-click page expanded, closed back to button.
+    with(|a| {
+        a.menu = None;
+        a.settings_open = false;
+        a.search_open = false;
+        (a.width, a.height) = (1280.0, 820.0);
+        a.settings.page_theme = "teal".into();
+        a.settings.anim.enabled = true;
+        a.fav_visible = true;
+        a.layers = None;
+        a.invalidate();
+        a.render();
+        save(a, &out.join("fav-resting.bmp"));
+        a.open_favorites_button();
+        if let Some(p) = &mut a.fav_panel { p.motion.finish(); }
+        a.paint_fav_icon();
+        a.paint_fav_content();
+        a.present_fav_panel();
+        save(a, &out.join("fav-expanded.bmp"));
+        a.close_favorites();
+        if let Some(p) = &mut a.fav_panel { p.motion.finish(); }
+        a.step_fav(0.001);
+        save(a, &out.join("fav-closed.bmp"));
     });
     // Imported wallpaper (one of the screenshots above reused as a picture).
     with(|a| {

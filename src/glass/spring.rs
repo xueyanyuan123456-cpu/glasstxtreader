@@ -152,6 +152,38 @@ impl Motion {
         }
     }
 
+    /// Beside geometry (build 19): one glass shape whose rect
+    /// interpolates pivot -> target, joined to the shrinking source
+    /// by the shader neck. At progress 0 popup == source == pivot
+    /// exactly (the resting button); at 1 popup == target, source
+    /// gone. No centre-travel big circle.
+    pub fn frame_beside(&self, g: &Geometry) -> Frame {
+        let (p, s) = (self.x, g.scale);
+        let c = p.clamp(0.0, 1.0);
+        let fx = self.effects();
+        let lerp = |a: f32, b: f32| a + (b - a) * p;
+        let popup = Rect::new(lerp(g.pivot.x, g.target.x), lerp(g.pivot.y, g.target.y),
+                              lerp(g.pivot.w, g.target.w).max(1.0), lerp(g.pivot.h, g.target.h).max(1.0));
+        let pr = g.pivot.w.min(g.pivot.h) / 2.0;
+        let gone = ((c - 0.5) / 0.45).clamp(0.0, 1.0);
+        let shrink = (1.0 - 0.75 * p).max(0.0) * (1.0 - gone * gone * (3.0 - 2.0 * gone));
+        let (sw, sh) = (g.pivot.w * shrink, g.pivot.h * shrink);
+        let (px, py) = (g.pivot.x + g.pivot.w / 2.0, g.pivot.y + g.pivot.h / 2.0);
+        Frame {
+            popup,
+            popup_radius: pr + (g.target_radius.min(pr) - pr) * c,
+            popup_scale: (popup.w / g.target.w.max(1.0)).max(0.001),
+            source: Rect::new(px - sw / 2.0, py - sh / 2.0, sw, sh),
+            source_radius: pr * shrink,
+            opacity: c,
+            content_blur: 4.0 * (1.0 - c) * s,
+            lens: fx.lens.abs() * s,
+            lens_blur: fx.blur.max(0.0) * s,
+            field: fx.field.clamp(0.0, 20.0) * s,
+            alpha: 1.0,
+        }
+    }
+
     pub fn frame(&self, g: &Geometry) -> Frame {
         let (p, s) = (self.x, g.scale);
         let c = p.clamp(0.0, 1.0);
@@ -229,6 +261,18 @@ mod tests {
         assert!(m.settled());
         let f = m.frame(&geo());
         assert!((f.popup.x - 500.0).abs() < 1.0 && (f.popup.h - 600.0).abs() < 1.5);
+        assert_eq!(f.source.w, 0.0);
+    }
+    #[test]
+    fn beside_lands_exact() {
+        let g = geo();
+        let mut m = Motion::new(true, 0.35);
+        let f0 = m.frame_beside(&g);
+        assert_eq!((f0.popup.x, f0.popup.y, f0.popup.w), (g.pivot.x, g.pivot.y, g.pivot.w));
+        assert_eq!(f0.source.w, g.pivot.w);
+        run(&mut m, 240);
+        let f = m.frame_beside(&g);
+        assert!((f.popup.x - g.target.x).abs() < 1.0 && (f.popup.h - g.target.h).abs() < 1.5);
         assert_eq!(f.source.w, 0.0);
     }
     #[test]

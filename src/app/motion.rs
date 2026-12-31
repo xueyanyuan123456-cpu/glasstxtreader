@@ -838,26 +838,9 @@ impl App {
         }
     }
 
-    /// Push blended keys to the resident layers and commit once.
+    /// Store blended keys; the one glass layer redraws per vsync
+    /// evaluating them (build 19, no star surfaces to keyframe).
     fn fav_apply(&mut self, keys: FavKeys, dur: f32, bubble: bool) {
-        let btn = self.fav_rect();
-        let side = (btn.w * 2.0).round().max(2.0);
-        let c = side / 2.0;
-        if let [Some(on), Some(off), Some(ring)] = &self.fav_star_surfaces {
-            self.gfx.keys_scale_xy(on, c, c, &keys.on_kx, &keys.on_ky);
-            self.gfx.keys_opacity(on, &keys.on_op);
-            self.gfx.keys_offset_x(on, &keys.on_dx);
-            self.gfx.keys_offset_y(on, &keys.on_dy);
-            self.gfx.keys_scale_xy(off, c, c, &keys.off_kx, &keys.off_ky);
-            self.gfx.keys_opacity(off, &keys.off_op);
-            self.gfx.keys_offset_x(off, &keys.off_dx);
-            self.gfx.keys_offset_y(off, &keys.off_dy);
-            self.gfx.keys_scale(ring, c, c, &keys.ring_k);
-            self.gfx.keys_opacity(ring, &keys.ring_op);
-        }
-        if let Some(glass) = &self.fav_surface {
-            self.gfx.keys_opacity(glass, &keys.glass_op);
-        }
         if self.fav_anim.as_ref().is_some_and(|a| a.bubble) && !bubble {
             self.fav_bubble_from = self.fav_bubble_r;
         }
@@ -866,7 +849,7 @@ impl App {
         }
         self.fav_anim = Some(FavAnim { start: std::time::Instant::now(), dur, bubble, keys });
         self.fav_lock(dur);
-        self.gfx.commit();
+        self.dirty_fav = true;
         self.fav_schedule();
         self.sync_ticker();
     }
@@ -1000,7 +983,6 @@ impl App {
     pub fn tick_glass_bubble(&mut self) {
         let Some(a) = &self.fav_anim else { return };
         let btn = self.fav_rect();
-        let side = (btn.w * 2.0).round().max(2.0);
         let full_r = btn.w / 2.0;
         let elapsed = a.start.elapsed().as_secs_f32();
         let r = if a.bubble {
@@ -1021,7 +1003,7 @@ impl App {
             return;
         };
         self.fav_bubble_r = r;
-        if let Some(layer) = self.fav_bubble_layer(side, r) {
+        if let Some((layer, _region)) = self.fav_bubble_layer(r) {
             if let Some(surf) = &mut self.fav_surface {
                 self.device_lost |= !self.gfx.present(surf, &layer);
             }
@@ -1113,12 +1095,7 @@ impl App {
         let target = self.fav_button_target();
         self.end_scroll();
         self.fav_scroll = 0.0;
-        let m = self.s(24.0);
-        let x0 = (target.x.min(btn.x) - m).max(0.0).floor();
-        let y0 = (target.y.min(btn.y) - m).max(0.0).floor();
-        let x1 = ((target.x + target.w).max(btn.x + btn.w) + m).min(self.width).ceil();
-        let y1 = ((target.y + target.h).max(btn.y + btn.h) + m).min(self.height).ceil();
-        let region = Rect::new(x0, y0, x1 - x0, y1 - y0);
+        let region = self.fav_region();
         let (Ok(content), Ok(icon)) = (
             self.gfx.gpu.layer(target.w as u32, target.h as u32),
             self.gfx.gpu.layer(btn.w as u32, btn.h as u32),
@@ -1208,6 +1185,10 @@ impl App {
             self.dirty_fav_entry = true;
         }
         self.tick_glass_bubble();
+        if self.fav_anim.as_ref().is_some_and(|a| !a.bubble) && self.fav_bubble_r <= 0.0 {
+            self.dirty_fav = true;
+            self.redraw();
+        }
         let mut drop_panel = false;
         if let Some(p) = &mut self.fav_panel {
             if !p.motion.settled() {

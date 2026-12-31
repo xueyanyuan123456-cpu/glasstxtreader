@@ -997,125 +997,155 @@ impl App {
         }
     }
 
-    /// Resident glass circle layer (settings.glass) + hover + pin dot.
-    /// The star glyphs live on their own resident layers; nothing is
-    /// swapped in or out at animation start/finish.
+    /// Fixed region of the one favorite glass (build 19): union of
+    /// the button and its beside page plus margin, clamped to the
+    /// window. The swapchain is always this size at rest, during
+    /// the morph and at landing, so nothing ever ResizeBuffers at
+    /// a hand-off (build 17 close misalignment root cause).
+    pub fn fav_region(&self) -> Rect {
+        let btn = self.fav_rect();
+        let target = self.fav_button_target();
+        let m = self.s(24.0);
+        let x0 = (target.x.min(btn.x) - m).max(0.0).floor();
+        let y0 = (target.y.min(btn.y) - m).max(0.0).floor();
+        let x1 = ((target.x + target.w).max(btn.x + btn.w) + m).min(self.width).ceil();
+        let y1 = ((target.y + target.h).max(btn.y + btn.h) + m).min(self.height).ceil();
+        Rect::new(x0, y0, (x1 - x0).max(2.0), (y1 - y0).max(2.0))
+    }
+
+    /// Star glyphs drawn into the same layer as the glass (build
+    /// 19: one set of stars, evaluated from the anim keys per
+    /// vsync; no resident star surfaces, no second set to swap).
+    fn draw_fav_stars(&self, cx: f32, cy: f32) {
+        let btn = self.fav_rect();
+        let radius = btn.w * (11.5 / 46.0);
+        let t = self.theme();
+        match &self.fav_anim {
+            Some(a) => {
+                let e = a.start.elapsed().as_secs_f32().min(a.dur);
+                let k = &a.keys;
+                let ev = super::motion::eval_keys;
+                let on_op = ev(&k.on_op, e);
+                if on_op > 0.003 {
+                    self.gfx.star_scaled(cx + ev(&k.on_dx, e), cy + ev(&k.on_dy, e), radius,
+                        ev(&k.on_kx, e), ev(&k.on_ky, e), rgb(0xF5B301, on_op), true, self.s(1.6));
+                }
+                let off_op = ev(&k.off_op, e);
+                if off_op > 0.003 {
+                    self.gfx.star_scaled(cx + ev(&k.off_dx, e), cy + ev(&k.off_dy, e), radius,
+                        ev(&k.off_kx, e), ev(&k.off_ky, e), rgb(t.ink, 0.85 * off_op), false, self.s(1.8));
+                }
+                let ring_op = ev(&k.ring_op, e);
+                if ring_op > 0.003 {
+                    let r = radius * 1.75 * ev(&k.ring_k, e);
+                    self.gfx.ring(cx, cy, r, rgb(0xF5B301, 0.95 * ring_op), radius * 0.16);
+                    for i in 0..8 {
+                        let a2 = i as f32 * std::f32::consts::FRAC_PI_4 + 0.39;
+                        let dr = radius * 0.15;
+                        self.gfx.fill(Rect::new(cx + a2.cos() * radius * 2.3 * ev(&k.ring_k, e) - dr,
+                            cy + a2.sin() * radius * 2.3 * ev(&k.ring_k, e) - dr, dr * 2.0, dr * 2.0),
+                            dr, rgb(0xF5B301, 0.95 * ring_op));
+                    }
+                }
+            }
+            None => {
+                if self.fav_is_current() {
+                    self.gfx.star(cx, cy, radius, rgb(0xF5B301, 1.0), true, self.s(1.6));
+                } else {
+                    self.gfx.star(cx, cy, radius, rgb(t.ink, 0.85), false, self.s(1.8));
+                }
+            }
+        }
+    }
+
+    fn fav_glass_op(&self) -> f32 {
+        match &self.fav_anim {
+            Some(a) => super::motion::eval_keys(&a.keys.glass_op, a.start.elapsed().as_secs_f32().min(a.dur)),
+            None => 1.0,
+        }
+    }
+
+    /// The one favorite glass at rest: circle + hover + pin dot +
+    /// star, all in the fixed region layer; rest transparent.
     pub fn fav_layer(&self) -> Option<(crate::glass::renderer::Layer, Rect)> {
         let l = self.layers.as_ref()?;
         let btn = self.fav_rect();
-        let side = (btn.w * 2.0).round().max(2.0);
-        let region = Rect::new(btn.x - (side - btn.w) / 2.0, btn.y - (side - btn.h) / 2.0, side, side);
+        let region = self.fav_region();
         let layer = self.cached_layer(3, region.w, region.h)?;
         let g = self.settings.glass;
         let t = self.theme();
-        let d = btn.w;
-        let c = side / 2.0;
-        let shape = Rect::new(c - d / 2.0, c - d / 2.0, d, d);
-        let opacity = (g.opacity + 0.30).min(0.92);
+        let shape = Rect::new(btn.x - region.x, btn.y - region.y, btn.w, btn.h);
+        let opacity = (g.opacity + 0.30).min(0.92) * self.fav_glass_op();
         let glass = GlassParams {
             client: region.array(),
             shape: shape.array(),
-            frame_radius_unit: [self.width, self.height, d / 2.0, self.scale],
+            frame_radius_unit: [self.width, self.height, btn.w / 2.0, self.scale],
             look: [if t.dark { 0.35 } else { 0.0 }, g.frost, g.refraction, g.dispersion],
             tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
             extra: [g.vibrancy, g.rim, g.lens, g.edge_dim],
         };
         let _ = self.gfx.fx.draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Rest);
+        let (cx, cy) = (shape.x + btn.w / 2.0, shape.y + btn.h / 2.0);
         self.gfx.over(&layer, || {
             if self.fav_hover {
-                self.gfx.fill(shape, d / 2.0, rgb(0xFFFFFF, 0.10));
+                self.gfx.fill(shape, btn.w / 2.0, rgb(0xFFFFFF, 0.10));
             }
             if self.settings.fav_pinned && self.settings.fav_pin_dot {
                 let pr = self.s(3.5);
-                self.gfx.fill(Rect::new(c + d * 0.30, c - d * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
+                self.gfx.fill(Rect::new(cx + btn.w * 0.30, cy - btn.w * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
             }
+            self.draw_fav_stars(cx, cy);
         });
         Some((layer, region))
     }
 
-    /// One resident glyph layer, drawn once per size/theme:
-    /// 0 yellow star, 1 white star, 2 gold ring with 8 sparkle dots.
-    /// Yellow is the resting gold at full alpha; keyframes fade it.
-    pub fn fav_star_layer(&self, kind: usize, side: f32) -> Option<crate::glass::renderer::Layer> {
-        let btn = self.fav_rect();
-        let radius = btn.w * (11.5 / 46.0);
-        let layer = self.gfx.gpu.layer(side as u32, side as u32).ok()?;
-        let c = side / 2.0;
-        self.gfx.paint(&layer, || match kind {
-            0 => self.gfx.star(c, c, radius, rgb(0xF5B301, 1.0), true, self.s(1.6)),
-            1 => {
-                let t = self.theme();
-                self.gfx.star(c, c, radius, rgb(t.ink, 0.85), false, self.s(1.8));
-            }
-            _ => {
-                let gold = rgb(0xF5B301, 0.95);
-                let r = radius * 1.75;
-                self.gfx.ring(c, c, r, gold, radius * 0.16);
-                for i in 0..8 {
-                    let a = i as f32 * std::f32::consts::FRAC_PI_4 + 0.39;
-                    let dr = radius * 0.15;
-                    self.gfx.fill(
-                        Rect::new(c + a.cos() * radius * 2.3 - dr, c + a.sin() * radius * 2.3 - dr, dr * 2.0, dr * 2.0),
-                        dr,
-                        gold,
-                    );
-                }
-            }
-        });
-        Some(layer)
-    }
-
-    /// Glass bubble at radius `r`: the resident glass layer redrawn
-    /// with the same shader/params as resting, refraction recomputed
-    /// at the live radius every vsync, never a scaled picture. At
-    /// r = btn.w/2 this is pixel-identical to fav_layer.
-    pub fn fav_bubble_layer(&self, side: f32, r: f32) -> Option<crate::glass::renderer::Layer> {
+    /// Glass bubble at radius `r` in the same fixed region layer.
+    pub fn fav_bubble_layer(&self, r: f32) -> Option<(crate::glass::renderer::Layer, Rect)> {
         let l = self.layers.as_ref()?;
         let btn = self.fav_rect();
-        let region = Rect::new(btn.x - (side - btn.w) / 2.0, btn.y - (side - btn.h) / 2.0, side, side);
+        let region = self.fav_region();
         let layer = self.cached_layer(5, region.w, region.h)?;
-        if r <= 1.0 {
-            self.gfx.paint(&layer, || {
-                if self.settings.fav_pinned && self.settings.fav_pin_dot {
-                    let t = self.theme();
-                    let pr = self.s(3.5);
-                    let c = side / 2.0;
-                    self.gfx.fill(Rect::new(c + btn.w * 0.30, c - btn.w * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
-                }
-            });
-            return Some(layer);
-        }
         let g = self.settings.glass;
         let t = self.theme();
-        let c = side / 2.0;
-        let shape = Rect::new(c - r, c - r, r * 2.0, r * 2.0);
-        let opacity = (g.opacity + 0.30).min(0.92);
-        let glass = GlassParams {
-            client: region.array(),
-            shape: shape.array(),
-            frame_radius_unit: [self.width, self.height, r, self.scale],
-            look: [if t.dark { 0.35 } else { 0.0 }, g.frost, g.refraction, g.dispersion],
-            tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
-            extra: [g.vibrancy, g.rim, g.lens, g.edge_dim],
-        };
-        let _ = self.gfx.fx.draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Rest);
-        self.gfx.over(&layer, || {
-            if self.fav_hover {
-                self.gfx.fill(shape, r, rgb(0xFFFFFF, 0.10));
-            }
-            if self.settings.fav_pinned && self.settings.fav_pin_dot {
-                let pr = self.s(3.5);
-                self.gfx.fill(Rect::new(c + btn.w * 0.30, c - btn.w * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
-            }
-        });
-        Some(layer)
+        let (cx, cy) = (btn.x - region.x + btn.w / 2.0, btn.y - region.y + btn.h / 2.0);
+        if r > 1.0 {
+            let shape = Rect::new(cx - r, cy - r, r * 2.0, r * 2.0);
+            let opacity = (g.opacity + 0.30).min(0.92) * self.fav_glass_op();
+            let glass = GlassParams {
+                client: region.array(),
+                shape: shape.array(),
+                frame_radius_unit: [self.width, self.height, r, self.scale],
+                look: [if t.dark { 0.35 } else { 0.0 }, g.frost, g.refraction, g.dispersion],
+                tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
+                extra: [g.vibrancy, g.rim, g.lens, g.edge_dim],
+            };
+            let _ = self.gfx.fx.draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Rest);
+            self.gfx.over(&layer, || {
+                if self.fav_hover {
+                    self.gfx.fill(shape, r, rgb(0xFFFFFF, 0.10));
+                }
+                if self.settings.fav_pinned && self.settings.fav_pin_dot {
+                    let pr = self.s(3.5);
+                    self.gfx.fill(Rect::new(cx + btn.w * 0.30, cy - btn.w * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
+                }
+                self.draw_fav_stars(cx, cy);
+            });
+        } else {
+            self.gfx.paint(&layer, || {
+                if self.settings.fav_pinned && self.settings.fav_pin_dot {
+                    let pr = self.s(3.5);
+                    self.gfx.fill(Rect::new(cx + btn.w * 0.30, cy - btn.w * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, 1.0));
+                }
+                self.draw_fav_stars(cx, cy);
+            });
+        }
+        Some((layer, region))
     }
 
     pub fn draw_fav(&mut self) {
-        // Build 16 true single layer: while the button page exists,
-        // the button's own glass surface IS the page (morph frames
-        // present into fav_surface); nothing here may repaint or
-        // reposition it as a button.
+        // Build 19 pure native: one glass, one fixed-region surface.
+        // While the button page exists the same surface shows the
+        // morph; nothing repaints it as a button, nothing swaps.
         if self.fav_panel.as_ref().is_some_and(|p| p.from_button) {
             self.fav_pending = None;
             return;
@@ -1127,69 +1157,36 @@ impl App {
             }
             return;
         }
-        let btn = self.fav_rect();
-        let side = (btn.w * 2.0).round().max(2.0);
-        // Star content only on size/theme change; presenting content
-        // does not touch the running keyframe properties.
-        let key = (side as u32, self.theme().ink);
-        if key != self.fav_star_key {
-            self.fav_star_key = key;
-            for kind in 0..3 {
-                if let Some(layer) = self.fav_star_layer(kind, side) {
-                    if let Some(surf) = &mut self.fav_star_surfaces[kind] {
-                        self.device_lost |= !self.gfx.present(surf, &layer);
-                    }
-                }
-            }
-        }
-        // Resting glyph state when no transition is running (file
-        // switch, resize, recover): same layers, final values.
         if self.fav_anim.is_none() {
-            let on = self.fav_is_current();
-            let ops = [if on { 1.0 } else { 0.0 }, if on { 0.0 } else { 1.0 }, 0.0];
-            for (surf, op) in self.fav_star_surfaces.iter().flatten().zip(ops) {
-                self.gfx.layer_reset(surf, 0.0, 0.0, op);
-            }
-            if let Some(glass) = &self.fav_surface {
-                self.gfx.set_opacity(glass, 1.0);
-            }
             self.fav_bubble_r = 0.0;
         }
-        // Glass content: bubble ticks own it while bubbling.
         let bubbling = self.fav_anim.as_ref().is_some_and(|a| a.bubble)
             || (self.fav_anim.is_some() && self.fav_bubble_r > 0.0);
+        if bubbling {
+            return; // bubble ticks own the layer
+        }
         let Some((layer, region)) = self.fav_layer() else { return };
+        let btn = self.fav_rect();
+        let (cx, cy) = (btn.x - region.x + btn.w / 2.0, btn.y - region.y + btn.h / 2.0);
         let a = self.settings.anim;
         let rise = self.s(14.0);
         let locked = self.fav_locked();
         let visible = self.fav_visible;
-        // Landing frame (build 17): stage the box at the button's
-        // exact resting spot and the star layers (staged above)
-        // before swapping the glass content, then commit once, so
-        // position + content + stars land together with no
-        // intermediate frame at the morph region.
-        let staged = pending.is_none() && !locked;
-        if staged {
-            if let Some(v) = &self.fav_box {
-                self.gfx.fav_box_set(v, region.x, region.y, if visible { 1.0 } else { 0.0 });
-            }
-        }
-        if !bubbling {
-            if let Some(s) = &mut self.fav_surface {
-                self.device_lost |= !self.gfx.present(s, &layer);
-            }
+        if let Some(s) = &mut self.fav_surface {
+            self.gfx.set(s, 0.0, 0.0, 1.0);
+            self.device_lost |= !self.gfx.present(s, &layer);
         }
         if let Some(v) = &self.fav_box {
             match pending {
                 Some(super::motion::FavMotion::Show) => {
-                    self.gfx.fav_box_animate(v, region.x, region.y, region.w, true, rise, &a);
+                    self.gfx.fav_box_animate(v, region.x, region.y, cx, cy, true, rise, &a);
                 }
                 Some(super::motion::FavMotion::Hide) => {
-                    self.gfx.fav_box_animate(v, region.x, region.y, region.w, false, rise, &a);
+                    self.gfx.fav_box_animate(v, region.x, region.y, cx, cy, false, rise, &a);
                 }
                 None => {
-                    if staged {
-                        self.gfx.commit();
+                    if !locked {
+                        self.gfx.fav_box_place(v, region.x, region.y, if visible { 1.0 } else { 0.0 });
                     }
                 }
             }
@@ -1334,16 +1331,33 @@ impl App {
         slot: usize,
         source_radius: Option<f32>,
     ) -> Option<crate::glass::renderer::Layer> {
+        self.morph_layer_geo(region, target, pivot, motion, content, icon, slot, source_radius, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn morph_layer_geo(
+        &self,
+        region: Rect,
+        target: Rect,
+        pivot: Rect,
+        motion: &Motion,
+        content: &crate::glass::renderer::Layer,
+        icon: &crate::glass::renderer::Layer,
+        slot: usize,
+        source_radius: Option<f32>,
+        beside: bool,
+    ) -> Option<crate::glass::renderer::Layer> {
         let l = self.layers.as_ref()?;
         let local = |r: Rect| Rect::new(r.x - region.x, r.y - region.y, r.w, r.h);
-        let f = motion.frame(&Geometry {
+        let geo = Geometry {
             target: local(target),
             pivot: local(pivot),
             has_source: true,
             target_radius: self.s(self.settings.glass.radius.min(20.0)),
             source_radius,
             scale: self.scale,
-        });
+        };
+        let f = if beside { motion.frame_beside(&geo) } else { motion.frame(&geo) };
         let g = self.settings.glass;
         let t = self.theme();
         let opacity = (g.opacity + 0.30).min(0.92);
@@ -1374,31 +1388,21 @@ impl App {
     pub fn fav_panel_layer(&self) -> Option<crate::glass::renderer::Layer> {
         let p = self.fav_panel.as_ref()?;
         let src_r = if p.from_button { p.pivot.w / 2.0 } else { self.s(self.settings.glass.radius.min(20.0)) };
-        self.morph_layer(p.region, p.target, p.pivot, &p.motion, &p.content, &p.icon, 4, Some(src_r))
+        self.morph_layer_geo(p.region, p.target, p.pivot, &p.motion, &p.content, &p.icon, 4, Some(src_r), p.from_button)
     }
 
     pub fn present_fav_panel(&mut self) {
         let Some(layer) = self.fav_panel_layer() else { return };
         let from_button = self.fav_panel.as_ref().is_some_and(|p| p.from_button);
         if from_button {
-            // True single layer (build 16): morph frames present
-            // into the button's own glass surface inside fav_box.
-            // The star content layers fade out in the same commit;
-            // the star itself rides the morph icon crossfade.
+            // Build 19: same fixed-region surface as the resting
+            // button; box already sits at region, size never changes.
             let region = self.fav_panel.as_ref().map(|p| p.region).unwrap_or_default();
-            // Stage box + surface + stars first, swap content, then
-            // one commit (build 17): opening must not show the morph
-            // picture at the button box spot for a frame either.
-            if let Some(s) = &self.fav_surface {
-                self.gfx.set(s, 0.0, 0.0, 1.0);
-            }
-            for surf in self.fav_star_surfaces.iter().flatten() {
-                self.gfx.layer_reset(surf, 0.0, 0.0, 0.0);
-            }
             if let Some(v) = &self.fav_box {
                 self.gfx.fav_box_set(v, region.x, region.y, 1.0);
             }
             if let Some(s) = &mut self.fav_surface {
+                self.gfx.set(s, 0.0, 0.0, 1.0);
                 self.device_lost |= !self.gfx.present(s, &layer);
             }
             self.gfx.commit();
@@ -1450,11 +1454,7 @@ impl App {
             };
             let m = self.s(24.0);
             let region = if from_button {
-                let x0 = (sb.x.min(entry.x) - m).max(0.0).floor();
-                let y0 = (sb.y.min(entry.y) - m).max(0.0).floor();
-                let x1 = ((sb.x + sb.w).max(entry.x + entry.w) + m).min(self.width).ceil();
-                let y1 = ((sb.y + sb.h).max(entry.y + entry.h) + m).min(self.height).ceil();
-                Rect::new(x0, y0, x1 - x0, y1 - y0)
+                self.fav_region()
             } else {
                 Rect::new((sb.x - m).max(0.0), (sb.y - m).max(0.0), sb.w + m * 2.0, sb.h + m * 2.0)
             };

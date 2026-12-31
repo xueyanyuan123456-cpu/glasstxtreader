@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 17;
+pub const BUILD: u32 = 19;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -1254,7 +1254,7 @@ impl App {
             || self.autoscroll.is_some()
             || self.menu.as_ref().is_some_and(|m| !m.motion.settled())
             || self.fav_panel.as_ref().is_some_and(|p| !p.motion.settled())
-            || self.fav_anim.as_ref().is_some_and(|a| a.bubble)
+            || self.fav_anim.is_some()
             || (self.fav_anim.is_some() && self.fav_bubble_r > 0.0)
             || (self.fav_entry_target() - self.fav_entry).abs() > 0.003
             || self.hover_moving()
