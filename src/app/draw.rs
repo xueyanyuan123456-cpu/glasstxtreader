@@ -372,8 +372,13 @@ impl App {
     }
 
     // ------------------------------------------------ selected marker
-    /// Current-row rect for the glass marker, or None when there is
-    /// no visible current row (build 16).
+    /// Current-row rect for the glass marker (build 16), or None
+    /// when there is no current row at all. Build 22: the rect is
+    /// virtual — returned even when the row is off-page — so the
+    /// spring always has a target and the marker slides in from
+    /// the edge together with the animated list scroll instead of
+    /// being cleared and teleporting. Visibility is an opacity
+    /// question handled in draw_sel, not a target question.
     pub fn sel_target(&self) -> Option<Rect> {
         if self.sidebar_fav() {
             let p = self.fav_panel.as_ref()?;
@@ -381,12 +386,7 @@ impl App {
                 return None;
             }
             let i = self.favorites.list().iter().position(|x| *x == self.current_path)?;
-            let r = self.fav_row_rect(i);
-            let list = self.fav_list_rect();
-            return (r.y + r.h > list.y && r.y < list.y + list.h).then_some(r);
-        }
-        if self.list_scrolling() {
-            return None;
+            return Some(self.fav_row_rect(i));
         }
         let m = self.main_layout();
         let list = m.list;
@@ -394,9 +394,19 @@ impl App {
             return None;
         }
         let i = self.entries.iter().position(|e| !e.is_dir && e.path == self.current_path)?;
-        let r = Rect::new(list.x, list.y + i as f32 * self.s(ROW_H) - self.list_scroll + self.s(2.0),
-            list.w - self.s(8.0), self.s(ROW_H) - self.s(4.0));
-        (r.y + r.h > list.y && r.y < list.y + list.h).then_some(r)
+        Some(Rect::new(list.x, list.y + i as f32 * self.s(ROW_H) - self.list_scroll + self.s(2.0),
+            list.w - self.s(8.0), self.s(ROW_H) - self.s(4.0)))
+    }
+
+    /// List viewport the marker must stay inside; outside it the
+    /// marker fades by overlap instead of painting over the
+    /// toolbar or card while it travels off-page (build 22).
+    fn sel_viewport(&self) -> Option<Rect> {
+        if self.sidebar_fav() {
+            return Some(self.fav_list_rect());
+        }
+        let m = self.main_layout();
+        m.sidebar.map(|_| m.list)
     }
 
     pub fn sel_moving(&self) -> bool {
@@ -410,13 +420,30 @@ impl App {
     pub fn sync_sel(&mut self) {
         match self.sel_target() {
             None => {
-                self.sel_cur = None;
+                // No current row (or sidebar gone / favorites page
+                // still morphing): hide, and drop the position only
+                // when there is truly nothing to mark, so a morph
+                // or a collapsed sidebar does not strand a stale
+                // spring origin (build 22).
+                if self.current_path.as_os_str().is_empty() || self.main_layout().sidebar.is_none() {
+                    self.sel_cur = None;
+                }
                 if let Some(s) = &self.sel_surface {
                     self.gfx.place(s, 0.0, 0.0, 0.0);
                 }
             }
             Some(t) => {
-                if self.sel_cur.is_none() || !self.settings.anim.enabled {
+                if self.list_scrolling() {
+                    // Native wheel scroll: the compositor moves the
+                    // rows, list_scroll already holds the final
+                    // offset. Track the row silently and stay
+                    // hidden, so the marker neither doubles the
+                    // row text nor slides after the scroll ends.
+                    self.sel_cur = Some(t);
+                    if let Some(s) = &self.sel_surface {
+                        self.gfx.place(s, 0.0, 0.0, 0.0);
+                    }
+                } else if self.sel_cur.is_none() || !self.settings.anim.enabled {
                     self.sel_cur = Some(t);
                     self.draw_sel();
                 } else if self.sel_moving() {
@@ -477,9 +504,21 @@ impl App {
                 self.gfx.text(&sub, Rect::new(title.x, self.s(26.0), title.w, self.s(18.0)), Style::Small, rgb(t.ink, 0.55));
             }
         });
+        // Fade by vertical overlap with the list viewport: fully
+        // off-page the marker is invisible, crossing the edge it
+        // slides in partial, inside it is opaque (build 22). The
+        // position itself is never cleared, so the spring keeps
+        // its origin across pages.
+        let alpha = match self.sel_viewport() {
+            Some(v) if r.h > 0.0 => {
+                let overlap = (r.y + r.h).min(v.y + v.h) - r.y.max(v.y);
+                (overlap / r.h).clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        };
         if let Some(s) = &mut self.sel_surface {
             self.device_lost |= !self.gfx.present(s, &layer);
-            self.gfx.place(s, r.x, r.y, 1.0);
+            self.gfx.place(s, r.x, r.y, alpha);
         }
     }
 
@@ -771,9 +810,9 @@ impl App {
         let scrolling = self.panel_scrolling(self.settings_open);
         self.gfx.over(&layer, || {
             let top = p.body.y;
-            for w in p.widgets.iter().take(p.head) {
-                self.draw_widget(w, self.settings_open);
-            }
+            // Head widgets live only on the header surface (build
+            // 22); drawing them here too doubled the title text
+            // once the opaque header backing came off.
             if !scrolling {
                 self.gfx.clip(p.body);
                 for w in p.widgets.iter().skip(p.head).filter(|w| w.r.y + w.r.h > top) {
@@ -813,24 +852,23 @@ impl App {
         }
     }
 
-    /// Header strip (glass + title + close) on its own surface
-    /// stacked above the native-scroll container, so scrolling
-    /// body content can never paint over the title (build 14).
+    /// Header strip (title + close) on its own surface stacked
+    /// above the native-scroll container, so scrolling body
+    /// content can never paint over the title (build 14).
+    /// Build 22: no opaque backing and no second glass pass. The
+    /// pierce-through root cause was body widgets counted as
+    /// header by position, fixed by the fixed head count
+    /// (build 16/17), and the scroll container clips to the body
+    /// rect, so body rows cannot enter the strip. The panel
+    /// surface underneath already paints the one glass material
+    /// (settings.glass) across the whole panel including this
+    /// strip; this layer only carries the head widgets on
+    /// transparency, so the top reads as the same glass as the
+    /// rest instead of a white slab.
     pub fn panel_header_layer(&self, settings: bool, p: &Panel) -> Option<crate::glass::renderer::Layer> {
-        let l = self.layers.as_ref()?;
         let hh = p.body.y.max(2.0);
         let layer = self.gfx.gpu.layer(p.rect.w as u32, hh as u32).ok()?;
-        let g = self.settings.glass;
-        let strip = Rect::new(p.rect.x, p.rect.y, p.rect.w, hh);
-        self.gfx.glass(&layer, &l.scene_back, strip, g.radius, &g, self.theme(), true, (self.width, self.height));
-        self.gfx.over(&layer, || {
-            // Opaque backing (build 15): a transparent glass strip
-            // cannot occlude scrolling body content beneath it, so
-            // rows showed through into the title. Card-colour fill
-            // under the title widgets blocks them physically; the
-            // glass rim above keeps the material read.
-            let t = self.theme();
-            self.gfx.fill(Rect::new(0.0, 0.0, p.rect.w, hh + g.radius), g.radius, rgb(t.card, 1.0));
+        self.gfx.paint(&layer, || {
             for w in p.widgets.iter().take(p.head) {
                 self.draw_widget(w, settings);
             }

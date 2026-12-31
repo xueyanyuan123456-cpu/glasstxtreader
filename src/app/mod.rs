@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 21;
+pub const BUILD: u32 = 22;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -863,7 +863,20 @@ impl App {
             self.list_target = y + row - h;
         }
         self.list_target = self.list_target.clamp(0.0, self.list_max());
-        self.list_scroll = self.list_target;
+        // Build 22: do not snap the list to the revealed row. The
+        // ticker eases list_scroll to list_target while the
+        // selection marker springs to its virtual row rect, so a
+        // cross-page switch reads as one motion — rows slide and
+        // the glass marker rides in from the edge — instead of
+        // the list jumping under a stationary marker. Animations
+        // off keeps the old instant reveal.
+        if self.settings.anim.enabled {
+            if (self.list_target - self.list_scroll).abs() > 0.3 {
+                self.sync_ticker();
+            }
+        } else {
+            self.list_scroll = self.list_target;
+        }
     }
 
     pub fn step_file(&mut self, d: isize) {
