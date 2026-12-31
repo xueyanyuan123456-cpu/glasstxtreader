@@ -400,14 +400,15 @@ impl App {
         let (Some(a), Some(b)) = (a, b) else { return false };
         let (show, hide) = if back == 0 { (a, b) } else { (b, a) };
         self.device_lost |= !self.gfx.present(show, &layer);
-        let _ = unsafe { DwmFlush() };
         self.gfx.set_container(&boxv, view);
-        // One commit swaps the pictures, so no frame shows a mismatch.
         self.panes_hidden[pane as usize] = false;
         self.gfx.set(show, 0.0, top - from, 1.0);
         self.gfx.ease_y(show, top - from, top - to, speed);
         self.gfx.set_opacity(hide, 0.0);
-        self.gfx.commit();
+        // State first, then redraw the main scene without this pane's
+        // text/thumb, and only then commit the native layer visible:
+        // both reach DWM for the same composition, so no frame ever
+        // shows the text twice (or the thumb already at its target).
         match pane {
             Pane::Page => {
                 self.scroll_y = to;
@@ -422,10 +423,13 @@ impl App {
         }
         let key = self.scroll_key(pane);
         self.nscroll = Some(NativeScroll { pane, from, to, start: std::time::Instant::now(), speed, key, front: back });
+        self.show_thumb(pane, view, max, from, to, speed);
+        self.redraw();
+        self.render();
+        self.gfx.commit();
         unsafe {
             let _ = SetTimer(Some(self.hwnd), TIMER_SCROLL, (7000.0 / speed) as u32 + 30, None);
         }
-        self.redraw();
         true
     }
 
@@ -455,15 +459,16 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_SCROLL);
         }
-        self.redraw();
-        self.render();
-        let _ = unsafe { DwmFlush() };
         if s.pane == Pane::Search {
             self.dirty_search = self.search_open;
         }
         if s.pane == Pane::Settings {
             self.dirty_settings = self.settings_open;
         }
+        // Queue the native hide first (uncommitted), then redraw the
+        // main scene taking text/thumb back: whichever commit flushes
+        // first, both changes land in the same composition, so there
+        // is no guaranteed double-drawn frame.
         let pair = match s.pane {
             Pane::Page => &self.panes.page,
             Pane::List => &self.panes.list,
@@ -473,8 +478,59 @@ impl App {
         for surface in pair.iter().flatten() {
             self.gfx.set_opacity(surface, 0.0);
         }
+        if let Some(t) = &self.thumb_surface {
+            self.gfx.set_opacity(t, 0.0);
+        }
         self.panes_hidden[s.pane as usize] = true;
+        self.redraw();
+        self.render();
         self.gfx.commit();
+    }
+
+    /// Scrollbar thumb geometry for a pane at scroll position `pos`:
+    /// (x, width, height, thumb y). Mirrors the static thumbs in
+    /// draw.rs so the hand-off does not jump.
+    fn thumb_geom(&self, pane: Pane, view: Rect, max: f32, pos: f32) -> Option<(f32, f32, f32, f32)> {
+        if max <= 0.0 {
+            return None;
+        }
+        let frac = (pos / max).clamp(0.0, 1.0);
+        let (x, w, th, y0, travel) = match pane {
+            Pane::Page => {
+                let track = view.h - self.s(12.0);
+                let th = (track * view.h / (max + view.h)).max(self.s(36.0));
+                (view.x + view.w - self.s(10.0), self.s(5.0), th, view.y + self.s(6.0), track - th)
+            }
+            Pane::List => {
+                let th = (view.h * view.h / (max + view.h)).max(self.s(32.0));
+                (view.x + view.w - self.s(5.0), self.s(4.0), th, view.y, view.h - th)
+            }
+            Pane::Search | Pane::Settings => {
+                let th = view.h * view.h / (view.h + max);
+                (view.x + view.w - self.s(7.0), self.s(4.0), th, view.y, view.h - th)
+            }
+        };
+        Some((x, w, th, y0 + travel * frac))
+    }
+
+    /// Thumb as its own compositor layer, eased with the same curve
+    /// and speed as the scroll layer. Caller commits.
+    fn show_thumb(&mut self, pane: Pane, view: Rect, max: f32, from: f32, to: f32, speed: f32) {
+        let (Some((x, w, th, y_from)), Some((_, _, _, y_to))) =
+            (self.thumb_geom(pane, view, max, from), self.thumb_geom(pane, view, max, to))
+        else {
+            return;
+        };
+        let Some(layer) = self.gfx.gpu.layer(w as u32, th as u32).ok() else { return };
+        let ink = crate::theme::by_id(&self.settings.page_theme).ink;
+        self.gfx.paint(&layer, || {
+            self.gfx.fill(Rect::new(0.0, 0.0, w, th), w / 2.0, super::gfx::rgb(ink, 0.3));
+        });
+        if let Some(s) = &mut self.thumb_surface {
+            self.device_lost |= !self.gfx.present(s, &layer);
+            self.gfx.set(s, x, y_from, 1.0);
+            self.gfx.ease_y(s, y_from, y_to, speed);
+        }
     }
 
     /// Ghost guard: a scroll surface may only be visible while its pane
@@ -518,7 +574,7 @@ impl App {
 
     fn fav_want_visible(&self) -> bool {
         self.settings.fav_pinned
-            || self.fav_hover
+            || self.fav_wake
             || self.fav_locked()
             || matches!(self.drag, super::Drag::FavButton(..))
             || self.fav_last_active.elapsed().as_secs_f32() < self.settings.fav_hide_delay
@@ -552,7 +608,7 @@ impl App {
         if let Some(t) = self.fav_anim_until {
             wake = Some((t - now).as_secs_f32().max(0.01));
         }
-        if self.fav_visible && !self.settings.fav_pinned && !self.fav_hover {
+        if self.fav_visible && !self.settings.fav_pinned && !self.fav_wake {
             let left = self.settings.fav_hide_delay - self.fav_last_active.elapsed().as_secs_f32();
             wake = Some(wake.map_or(left.max(0.01), |w| w.min(left.max(0.01))));
         }
@@ -568,7 +624,12 @@ impl App {
 
     pub fn on_fav_timer(&mut self) {
         if !self.fav_locked() {
-            self.fav_anim_until = None;
+            if self.fav_anim_until.take().is_some() {
+                // Lock expired: always re-place once, so a resize/DPI
+                // change during the animation cannot strand the
+                // button at a stale position.
+                self.dirty_fav = true;
+            }
             if self.fav_anim.is_some() {
                 self.finish_fav_anim();
             }
@@ -734,6 +795,8 @@ impl App {
         }
         let on = self.favorites.toggle(&self.current_path.clone());
         let _ = self.favorites.save(&self.paths.favorites_file());
+        self.dirty_fav_panel = self.fav_panel.is_some();
+        self.dirty_fav_entry = true;
         self.fav_last_active = std::time::Instant::now();
         self.start_star_anim(on);
         self.redraw();
@@ -771,7 +834,6 @@ impl App {
         let Some(sb) = self.main_layout().sidebar else { return };
         let Some(entry) = self.fav_entry_rect() else { return };
         self.end_scroll();
-        self.fav_open = true;
         self.fav_scroll = 0.0;
         let m = self.s(24.0);
         let region = Rect::new((sb.x - m).max(0.0), (sb.y - m).max(0.0), sb.w + m * 2.0, sb.h + m * 2.0);
@@ -787,6 +849,8 @@ impl App {
         if !a.enabled || !a.morph_menu {
             motion.finish();
         }
+        self.fav_open = true;
+        self.dirty_fav_entry = true;
         self.fav_panel = Some(FavPanel { motion, region, target: sb, pivot: entry, content, icon });
         self.paint_fav_icon();
         self.paint_fav_content();
@@ -831,6 +895,7 @@ impl App {
             if let Some(s) = &self.fav_panel_surface {
                 self.gfx.place(s, 0.0, 0.0, 0.0);
             }
+            self.dirty_fav_entry = true;
             self.redraw();
         }
     }
@@ -840,10 +905,10 @@ impl App {
         let entry_t = self.fav_entry_target();
         if (entry_t - self.fav_entry).abs() > 0.003 {
             self.fav_entry += (entry_t - self.fav_entry) * k;
-            self.redraw();
+            self.dirty_fav_entry = true;
         } else if self.fav_entry != entry_t {
             self.fav_entry = entry_t;
-            self.redraw();
+            self.dirty_fav_entry = true;
         }
         self.tick_glass_bubble();
         let mut drop_panel = false;

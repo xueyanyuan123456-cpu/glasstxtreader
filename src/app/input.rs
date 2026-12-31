@@ -43,14 +43,27 @@ impl App {
     fn recover(&mut self) {
         self.device_lost = false;
         self.paths.log("graphics device lost, recreating");
+        // Every floating state tied to the old device goes: no blank
+        // panel left intercepting clicks, no stale lock or toast.
         self.menu = None;
+        self.hide_menu = false;
+        self.fav_panel = None;
+        self.fav_open = false;
+        self.toast = None;
+        self.panes_hidden = [true; 4];
+        self.fav_anim_until = None;
+        self.fav_pending = None;
+        self.dirty_fav_panel = false;
+        self.dirty_menu = false;
         self.layers = None;
-        for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface, &mut self.fav_surface, &mut self.fav_panel_surface] {
+        for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface, &mut self.fav_surface, &mut self.fav_panel_surface, &mut self.fav_entry_surface, &mut self.thumb_surface] {
             *s = None;
         }
         self.fav_box = None;
         self.fav_star_surfaces = [None, None, None];
         self.fav_anim = None;
+        self.fav_visible = self.settings.fav_pinned || self.fav_wake
+            || self.fav_last_active.elapsed().as_secs_f32() < self.settings.fav_hide_delay;
         self.press = None;
         self.press_surface = None;
         self.nav = None;
@@ -93,6 +106,7 @@ impl App {
                 self.gfx.layer_reset(surf, 0.0, 0.0, 0.0);
             }
         }
+        self.fav_entry_surface = self.gfx.surface(2, 2);
         self.fav_panel_surface = self.gfx.surface(2, 2);
         self.search_surface = self.gfx.surface(2, 2);
         self.panes.search_box = self.gfx.container();
@@ -104,9 +118,11 @@ impl App {
         if let Some(b) = &self.panes.settings_box {
             self.panes.settings = [self.gfx.surface_in(b), self.gfx.surface_in(b)];
         }
+        self.thumb_surface = self.gfx.surface(2, 2);
         self.menu_surface = self.gfx.surface(2, 2);
         self.toast_surface = self.gfx.surface(2, 2);
         self.dirty_fav = true;
+        self.dirty_fav_entry = true;
         self.fav_sync();
     }
 
@@ -149,6 +165,16 @@ impl App {
         self.list_target = self.list_target.clamp(0.0, self.list_max());
         self.list_scroll = self.list_target;
         self.fav_scroll = self.fav_scroll.clamp(0.0, self.fav_max_scroll());
+        // A resize/restore during show/hide (or a star transition)
+        // cancels it: the button is placed statically at the new
+        // geometry instead of being stranded by the lock.
+        self.fav_anim_until = None;
+        self.fav_pending = None;
+        if self.fav_anim.take().is_some() {
+            for surf in self.fav_star_surfaces.iter().flatten() {
+                self.gfx.layer_reset(surf, 0.0, 0.0, 0.0);
+            }
+        }
         self.dirty_fav = true;
         self.invalidate();
     }
@@ -390,8 +416,7 @@ impl App {
                             self.load_folder(parent, Some(path));
                         }
                     }
-                    self.paint_fav_content();
-                    self.present_fav_panel();
+                    self.dirty_fav_panel = self.fav_panel.is_some();
                 }
             }
             Id::PickBackground => return Some(Action::PickImage),
@@ -415,10 +440,10 @@ impl App {
             let kind = menu.kind;
             self.close_menu();
             if let Id::MenuItem(i) = id {
+                // Label/colours/checks refresh through the dirty
+                // channel in the render right after this handler.
                 self.menu_pick(kind, i);
-                // The button's label or colours may have changed.
-                self.render();
-                self.paint_menu_icon();
+                self.dirty_menu = self.menu.is_some();
             }
             return None;
         }
@@ -427,6 +452,9 @@ impl App {
                 return None;
             }
             let r = self.fav_rect();
+            self.fav_hover = true;
+            self.fav_wake = true;
+            self.dirty_fav = true;
             self.drag = Drag::FavButton(x - r.x, y - r.y, false);
             self.fav_last_active = Instant::now();
             unsafe {
@@ -495,6 +523,7 @@ impl App {
     fn mouse_up(&mut self) -> Option<Action> {
         if let Drag::FavButton(_, _, moved) = self.drag {
             self.drag = Drag::None;
+            self.fav_hover = self.fav_rect().contains(self.mouse.0, self.mouse.1);
             self.fav_last_active = Instant::now();
             if moved {
                 self.schedule_save();
@@ -601,18 +630,24 @@ impl App {
                 a.moved = true;
             }
         }
-        // Sense zone around the button, independent of whether it is
-        // currently shown, so an unpinned hidden button can be woken.
+        // Wake sense zone (button + 24pt, independent of visibility)
+        // only drives show/hide; the highlight follows the button
+        // body alone, and either change redraws the button layer.
         let zone = self.fav_rect();
         let pad = self.s(24.0);
-        let fav_hover = x >= zone.x - pad && x <= zone.x + zone.w + pad && y >= zone.y - pad && y <= zone.y + zone.h + pad;
-        if fav_hover != self.fav_hover {
-            self.fav_hover = fav_hover;
-            if fav_hover {
+        let wake = x >= zone.x - pad && x <= zone.x + zone.w + pad && y >= zone.y - pad && y <= zone.y + zone.h + pad;
+        let hover = zone.contains(x, y);
+        if hover != self.fav_hover {
+            self.fav_hover = hover;
+            self.dirty_fav = true;
+        }
+        if wake != self.fav_wake {
+            self.fav_wake = wake;
+            if wake {
                 self.fav_last_active = Instant::now();
             }
             self.fav_sync();
-        } else if fav_hover {
+        } else if wake {
             self.fav_last_active = Instant::now();
         }
         if (self.fav_entry_target() - self.fav_entry).abs() > 0.003 {
@@ -621,13 +656,12 @@ impl App {
         let id = self.hit_test(x, y);
         if id != self.hover {
             self.hover = id;
+            self.dirty_fav_entry = true;
             if self.fav_open {
-                self.paint_fav_content();
-                self.present_fav_panel();
+                self.dirty_fav_panel = self.fav_panel.is_some();
             }
             if self.menu.is_some() {
-                self.paint_menu_content();
-                self.present_menu();
+                self.dirty_menu = true;
             } else if self.settings_open {
                 self.dirty_settings = true;
                 self.redraw();
@@ -660,8 +694,7 @@ impl App {
             }
         } else if self.fav_open && self.main_layout().sidebar.is_some_and(|sb| sb.contains(x, y)) {
             self.fav_scroll = (self.fav_scroll - step).clamp(0.0, self.fav_max_scroll());
-            self.paint_fav_content();
-            self.present_fav_panel();
+            self.dirty_fav_panel = self.fav_panel.is_some();
         } else if ctrl {
             self.set_font(self.settings.font_size + notches.signum());
         } else if self.main_layout().sidebar.is_some_and(|r| r.contains(x, y)) {
@@ -701,6 +734,8 @@ impl App {
                 self.close_settings();
             } else if self.search_open {
                 self.collapse_search();
+            } else if self.fav_open {
+                self.close_favorites();
             } else {
                 self.autoscroll = None;
             }
@@ -1021,6 +1056,13 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 a.scale = ((wp.0 & 0xffff) as f32 / 96.0).clamp(0.5, 4.0);
                 a.gfx.set_scale(a.scale);
                 a.layout_cache.get_mut().clear();
+                a.fav_anim_until = None;
+                a.fav_pending = None;
+                if a.fav_anim.take().is_some() {
+                    for surf in a.fav_star_surfaces.iter().flatten() {
+                        a.gfx.layer_reset(surf, 0.0, 0.0, 0.0);
+                    }
+                }
                 a.invalidate();
             });
             let r = &*(lp.0 as *const RECT);
@@ -1050,6 +1092,11 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             with(|a| {
                 a.hover = Id::Nothing;
                 a.fav_hover = false;
+                a.fav_wake = false;
+                a.dirty_fav = true;
+                a.dirty_fav_entry = true;
+                a.dirty_fav_panel = a.fav_panel.is_some();
+                a.dirty_menu = a.menu.is_some();
                 a.fav_sync();
                 a.sync_ticker();
                 a.dirty_search = a.search_open;

@@ -52,6 +52,9 @@ fn save(app: &mut App, path: &Path) {
     if let Some((l, r)) = app.fav_layer() {
         floats.push((l, r));
     }
+    if let Some((l, r)) = app.fav_entry_layer() {
+        floats.push((l, r));
+    }
     if let Some(l) = app.fav_panel_layer() {
         floats.push((l, app.fav_panel.as_ref().map(|p| p.region).unwrap_or_default()));
     }

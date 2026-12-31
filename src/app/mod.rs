@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 6;
+pub const BUILD: u32 = 7;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -236,7 +236,15 @@ pub struct App {
     /// Player-style transition layers: 0 yellow star, 1 white, 2 ring/bubble.
     pub fav_star_surfaces: [Option<Surface>; 3],
     pub fav_panel_surface: Option<Surface>,
+    /// Favorites entry pill: resting liquid glass, same shader as the
+    /// morph so the hand-off frame does not change material.
+    pub fav_entry_surface: Option<Surface>,
+    /// Native-scroll thumb, animated by DWM with the scroll layer.
+    pub thumb_surface: Option<Surface>,
     pub dirty_fav: bool,
+    pub dirty_fav_entry: bool,
+    pub dirty_fav_panel: bool,
+    pub dirty_menu: bool,
     pub dirty_chrome: bool,
     pub dirty_main: bool,
     pub dirty_search: bool,
@@ -318,6 +326,9 @@ pub struct App {
     pub fav_anim: Option<motion::FavAnim>,
     /// Scroll surfaces already forced hidden (ghost guard), per pane.
     pub panes_hidden: [bool; 4],
+    /// Mouse inside the wake sense zone (button + 24pt): visibility only.
+    pub fav_wake: bool,
+    /// Mouse actually on the button body: highlight only.
     pub fav_hover: bool,
     pub fav_last_active: Instant,
     pub fav_open: bool,
@@ -325,7 +336,7 @@ pub struct App {
     pub fav_panel: Option<motion::FavPanel>,
     pub fav_scroll: f32,
     /// Reused overlay textures: search, settings, menu.
-    pub panel_cache: std::cell::RefCell<[Option<Layer>; 6]>,
+    pub panel_cache: std::cell::RefCell<[Option<Layer>; 7]>,
 }
 
 impl App {
@@ -375,7 +386,12 @@ impl App {
             fav_box: None,
             fav_star_surfaces: [None, None, None],
             fav_panel_surface: None,
+            fav_entry_surface: None,
+            thumb_surface: None,
             dirty_fav: true,
+            dirty_fav_entry: true,
+            dirty_fav_panel: false,
+            dirty_menu: false,
             dirty_chrome: true,
             dirty_main: true,
             dirty_search: false,
@@ -446,6 +462,7 @@ impl App {
             fav_pending: None,
             fav_anim: None,
             panes_hidden: [true; 4],
+            fav_wake: false,
             fav_hover: false,
             fav_last_active: Instant::now(),
             fav_open: false,
@@ -461,6 +478,12 @@ impl App {
         self.dirty_main = true;
         self.dirty_search = self.search_open;
         self.dirty_settings = self.settings_open;
+        // Floating glass layers are part of the same cascade: layout,
+        // theme or glass changes must not leave them stale.
+        self.dirty_fav = true;
+        self.dirty_fav_entry = true;
+        self.dirty_fav_panel = self.fav_panel.is_some();
+        self.dirty_menu = self.menu.is_some();
     }
 
     pub fn redraw(&mut self) {
@@ -546,6 +569,7 @@ impl App {
                         Err(e) => self.paths.log(&format!("read_dir {}: {e}", folder.display())),
                     }
                     self.index_files();
+                    self.dirty_fav_panel = self.fav_panel.is_some();
                     if !self.files.is_empty() {
                         let idx = want.and_then(|w| self.paths_list.iter().position(|p| *p == w)).unwrap_or(0);
                         self.open_file(idx, Want::default());
@@ -616,6 +640,7 @@ impl App {
             reflow: self.settings.reflow,
         });
         self.ensure_list_visible();
+        self.dirty_fav_panel = self.fav_panel.is_some();
         self.schedule_save();
         self.redraw();
     }

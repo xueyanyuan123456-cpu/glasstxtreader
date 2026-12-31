@@ -74,6 +74,10 @@ pub struct Geometry {
     /// True when the pivot is a real glass button that merges with the popup.
     pub has_source: bool,
     pub target_radius: f32,
+    /// Resting source corner radius; None = pill (half the short side).
+    /// The favorites entry sets this so its last morph frame matches
+    /// the resting glass entry exactly.
+    pub source_radius: Option<f32>,
     /// DPI scale.
     pub scale: f32,
 }
@@ -176,7 +180,7 @@ impl Motion {
             popup_radius: round + (g.target_radius.min(round) - round) * c,
             popup_scale: scale,
             source: Rect::new(sx - sw / 2.0, sy - sh / 2.0, sw, sh),
-            source_radius: sw.min(sh) / 2.0,
+            source_radius: g.source_radius.map_or(sw.min(sh) / 2.0, |r| r * shrink),
             opacity: c,
             content_blur: 4.0 * (1.0 - c) * s,
             lens: fx.lens.abs() * s,
@@ -214,7 +218,7 @@ mod tests {
     fn geo() -> Geometry {
         Geometry { target: Rect::new(500.0, 100.0, 440.0, 600.0),
                    pivot: Rect::new(980.0, 640.0, 44.0, 44.0),
-                   has_source: true, target_radius: 28.0, scale: 1.0 }
+                   has_source: true, target_radius: 28.0, source_radius: None, scale: 1.0 }
     }
     fn run(m: &mut Motion, n: u32) { for _ in 0..n { m.advance(1.0 / 240.0); } }
 

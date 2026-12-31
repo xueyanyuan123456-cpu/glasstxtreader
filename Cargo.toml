@@ -1,6 +1,6 @@
 [package]
 name = "glasstxtreader"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Portable Windows TXT reader: Rust + DirectWrite, liquid glass UI, DirectComposition animations at 240Hz"
 
