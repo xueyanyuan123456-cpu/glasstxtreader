@@ -328,10 +328,19 @@ impl App {
         gfx.unclip();
     }
 
+    fn cached_layer(&self, slot: usize, w: f32, h: f32) -> Option<crate::glass::renderer::Layer> {
+        let (w, h) = ((w as u32).max(2), (h as u32).max(2));
+        let mut cache = self.panel_cache.borrow_mut();
+        if cache[slot].as_ref().is_none_or(|l| l.w != w || l.h != h) {
+            cache[slot] = self.gfx.gpu.layer(w, h).ok();
+        }
+        cache[slot].clone()
+    }
+
     /// Glass panel + widgets into an offscreen layer.
     pub fn panel_layer(&self, p: &Panel) -> Option<crate::glass::renderer::Layer> {
         let l = self.layers.as_ref()?;
-        let layer = self.gfx.gpu.layer(p.rect.w as u32, p.rect.h as u32).ok()?;
+        let layer = self.cached_layer(self.settings_open as usize, p.rect.w, p.rect.h)?;
         let g = self.settings.glass;
         self.gfx.glass(&layer, &l.scene_back, p.rect, g.radius, &g, self.theme(), true, (self.width, self.height));
         self.gfx.over(&layer, || {
@@ -495,7 +504,7 @@ impl App {
             content_size: [menu.content.w as f32, menu.content.h as f32, menu.icon.w as f32, menu.icon.h as f32],
             fade: [f.alpha, 0.0, 0.0, 0.0],
         };
-        let layer = self.gfx.gpu.layer(reg.w as u32, reg.h as u32).ok()?;
+        let layer = self.cached_layer(2, reg.w, reg.h)?;
         self.gfx
             .fx
             .draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Morph { params: &morph, content: &menu.content, icon: &menu.icon })

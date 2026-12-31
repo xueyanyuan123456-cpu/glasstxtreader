@@ -2,8 +2,11 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'build-*']
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   windows:
@@ -16,10 +19,10 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Cargo check
-        run: cargo check --release --target x86_64-pc-windows-msvc
+      - name: Tests
+        run: cargo test --release --target x86_64-pc-windows-msvc
 
-      - name: Build release (build 2)
+      - name: Build release (build 3)
         run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Assemble portable package
@@ -33,6 +36,40 @@ jobs:
       - name: Upload portable package
         uses: actions/upload-artifact@v4
         with:
-          name: glasstxtreader-build2
+          name: glasstxtreader-build3
           path: dist/**
           include-hidden-files: true
+
+      - name: Smoke test and UI screenshots (10000 txt)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force corpus, shot-app, shots | Out-Null
+          $utf8 = New-Object System.Text.UTF8Encoding $false
+          foreach ($i in 1..10000) {
+            $mark = if ($i % 7 -eq 0) { "远处的灯火一明一暗。" } else { "风从山口吹进来。" }
+            $body = (1..30 | ForEach-Object { "　　第 $_ 段。她站在廊下，想着明天的路。$mark" }) -join "`n"
+            [IO.File]::WriteAllText("$PWD\corpus\第$($i)章.txt", $body, $utf8)
+          }
+          Copy-Item dist\glasstxtreader\glasstxtreader.exe shot-app\
+          $p = Start-Process "$PWD\shot-app\glasstxtreader.exe" -ArgumentList '--shot', "$PWD\shots", "$PWD\corpus" -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(600000)) { $p.Kill(); throw "timeout" }
+          "exit $($p.ExitCode)" | Add-Content shots\log.txt
+          Get-Content shots\log.txt
+          Add-Type -AssemblyName System.Drawing
+          Get-ChildItem shots\*.bmp | ForEach-Object {
+            $img = [System.Drawing.Image]::FromFile($_.FullName)
+            $img.Save(($_.FullName -replace 'bmp$','png'), [System.Drawing.Imaging.ImageFormat]::Png)
+            $img.Dispose(); Remove-Item $_.FullName
+          }
+
+      - name: Push screenshots to ci-shots branch
+        if: github.ref != 'refs/heads/main'
+        shell: bash
+        continue-on-error: true
+        run: |
+          cd shots
+          git init -q && git checkout -q -b ci-shots
+          git add . && git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "screenshots for ${GITHUB_SHA::7}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" ci-shots

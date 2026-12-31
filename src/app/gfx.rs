@@ -51,6 +51,8 @@ pub struct Surface {
     visual: IDCompositionVisual2,
     w: u32,
     h: u32,
+    /// Last static position, so a redraw does not cancel a running slide.
+    pos: std::cell::Cell<(f32, f32)>,
 }
 
 pub struct Comp {
@@ -333,7 +335,7 @@ impl Gfx {
             visual.SetContent(&chain).ok()?;
             // insertabove = FALSE with no reference puts it on top.
             comp.root.AddVisual(&visual, false, None).ok()?;
-            Some(Surface { chain, visual, w: desc.Width, h: desc.Height })
+            Some(Surface { chain, visual, w: desc.Width, h: desc.Height, pos: Default::default() })
         }
     }
 
@@ -356,6 +358,7 @@ impl Gfx {
     /// Show at (x, y): spring rise + grow + fade, all run by DWM.
     pub fn animate_in(&self, s: &Surface, x: f32, y: f32, a: &Anim) {
         let Some(comp) = &self.comp else { return };
+        s.pos.set((x, y));
         let run = || -> Result<()> {
             unsafe {
                 let dev: IDCompositionDevice2 = comp.device.cast()?;
@@ -418,6 +421,9 @@ impl Gfx {
     /// Follow a layout change without touching opacity or transforms.
     pub fn move_to(&self, s: &Surface, x: f32, y: f32) {
         let Some(comp) = &self.comp else { return };
+        if s.pos.replace((x, y)) == (x, y) {
+            return;
+        }
         unsafe {
             if let Ok(dev) = comp.device.cast::<IDCompositionDevice2>() {
                 let _ = s.visual.SetOffsetX2(x);
@@ -430,6 +436,7 @@ impl Gfx {
     /// Jump to a position and opacity with no animation.
     pub fn place(&self, s: &Surface, x: f32, y: f32, opacity: f32) {
         let Some(comp) = &self.comp else { return };
+        s.pos.set((x, y));
         unsafe {
             let _ = s.visual.SetOffsetX2(x);
             let _ = s.visual.SetOffsetY2(y);

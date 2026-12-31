@@ -35,6 +35,7 @@ pub struct MorphParams {
 }
 
 /// A texture usable by both Direct2D (draw) and the shader (sample).
+#[derive(Clone)]
 pub struct Layer {
     pub tex: ID3D11Texture2D,
     pub srv: ID3D11ShaderResourceView,

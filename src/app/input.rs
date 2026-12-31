@@ -202,8 +202,7 @@ impl App {
                 self.settings.reflow = !self.settings.reflow;
                 self.doc_path = PathBuf::new();
                 if let Some(i) = self.current_index {
-                    let line = (self.doc.lines.len() as f32 * ratio) as usize;
-                    self.open_file(i, Want { line: Some(line), center: false });
+                    self.open_file(i, Want { line: None, center: false, chars });
                 }
                 if self.search_open || self.search_collapsed {
                     self.run_search();
@@ -537,7 +536,7 @@ impl App {
     fn edited(&mut self) {
         self.dirty_search = true;
         unsafe {
-            let _ = SetTimer(Some(self.hwnd), TIMER_SEARCH, 250, None);
+            let _ = SetTimer(Some(self.hwnd), TIMER_SEARCH, 300, None);
         }
     }
 
@@ -595,6 +594,7 @@ impl App {
                 if self.job.is_none() && self.folder_loading.is_none() {
                     kill(self.hwnd);
                 }
+                self.collect_hits();
                 if self.folder_loading.is_some() || !self.search_open {
                     self.redraw();
                 } else {

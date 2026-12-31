@@ -59,7 +59,11 @@ impl App {
         let (w, h) = (self.width, self.height);
         let gap = self.s(12.0);
         let narrow = w < self.s(780.0);
-        let show = if narrow { self.narrow_sidebar } else { self.sidebar_visible };
+        let show = if narrow {
+            self.narrow_sidebar || (self.folder.as_os_str().is_empty() && self.folder_loading.is_none())
+        } else {
+            self.sidebar_visible
+        };
         let side_w = if narrow {
             self.s(240.0).min(w * 0.42)
         } else {

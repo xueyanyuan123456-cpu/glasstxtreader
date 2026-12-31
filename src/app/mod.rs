@@ -762,7 +762,7 @@ impl App {
         self.timer(TIMER_PROGRESS, 120);
     }
 
-    fn collect_hits(&mut self) {
+    pub fn collect_hits(&mut self) {
         let Some(job) = self.job.clone() else { return };
         let finished = job.finished();
         for (file, lines) in job.take() {
