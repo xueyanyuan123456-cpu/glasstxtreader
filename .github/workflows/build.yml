@@ -22,7 +22,7 @@ jobs:
       - name: Tests
         run: cargo test --release --target x86_64-pc-windows-msvc
 
-      - name: Build release (build 3)
+      - name: Build release (build 4)
         run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Assemble portable package
@@ -36,7 +36,7 @@ jobs:
       - name: Upload portable package
         uses: actions/upload-artifact@v4
         with:
-          name: glasstxtreader-build3
+          name: glasstxtreader-build4
           path: dist/**
           include-hidden-files: true
 
