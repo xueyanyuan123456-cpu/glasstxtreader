@@ -217,6 +217,43 @@ impl Gfx {
         let _ = unsafe { l.GetMetrics(&mut m) };
         m.widthIncludingTrailingWhitespace
     }
+    /// Five-point star as a path (no symbol font fallback).
+    pub fn star(&self, cx: f32, cy: f32, r: f32, c: D2D1_COLOR_F, filled: bool, width: f32) {
+        let Some(b) = self.brush(c) else { return };
+        let dc = &self.gpu.d2d;
+        let run = || -> Result<()> {
+            unsafe {
+                let factory: ID2D1Factory1 = dc.GetFactory()?.cast()?;
+                let geo = factory.CreatePathGeometry()?;
+                let sink = geo.Open()?;
+                for i in 0..10 {
+                    let rad = if i % 2 == 0 { r } else { r * 0.45 };
+                    let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                    let pt = Vector2 { X: cx + rad * a.cos(), Y: cy + rad * a.sin() };
+                    if i == 0 {
+                        sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_FILLED);
+                    } else {
+                        sink.AddLine(pt);
+                    }
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()?;
+                if filled {
+                    dc.FillGeometry(&geo, &b, None);
+                } else {
+                    dc.DrawGeometry(&geo, &b, width, None);
+                }
+                Ok(())
+            }
+        };
+        let _ = run();
+    }
+    pub fn ring(&self, cx: f32, cy: f32, r: f32, c: D2D1_COLOR_F, width: f32) {
+        if let Some(b) = self.brush(c) {
+            let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
+            unsafe { self.gpu.d2d.DrawEllipse(&e, &b, width, None) }
+        }
+    }
     pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: D2D1_COLOR_F) {
         if let Some(b) = self.brush(c) {
             unsafe {

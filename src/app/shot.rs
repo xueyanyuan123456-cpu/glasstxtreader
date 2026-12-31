@@ -49,6 +49,12 @@ fn save(app: &mut App, path: &Path) {
         let p = app.settings_panel();
         floats.extend(app.panel_layer(&p).map(|l| (l, p.rect)));
     }
+    if let Some((l, r)) = app.fav_layer() {
+        floats.push((l, r));
+    }
+    if let Some(l) = app.fav_panel_layer() {
+        floats.push((l, app.fav_panel.as_ref().map(|p| p.region).unwrap_or_default()));
+    }
     if let Some(l) = app.menu_layer() {
         floats.push((l, app.menu.as_ref().map(|m| m.region).unwrap_or_default()));
     }

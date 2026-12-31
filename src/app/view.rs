@@ -147,6 +147,10 @@ impl App {
     }
 
     pub fn search_panel(&self) -> Panel {
+        self.search_panel_at(self.search_scroll)
+    }
+
+    pub fn search_panel_at(&self, scroll: f32) -> Panel {
         use super::gfx::Style;
         let m = self.s(12.0);
         let card = self.main_layout().card;
@@ -161,7 +165,7 @@ impl App {
         let mut fixed = vec![
             label(Rect::new(pad, pad, self.s(60.0), bh), "搜索", Style::Title),
             pill(Id::FieldMinus, Rect::new(pad + self.s(60.0), pad, bh, bh), "−", false),
-            label(Rect::new(pad + self.s(94.0), pad, self.s(44.0), bh), format!("{n} / 6"), Style::Center),
+            label(Rect::new(pad + self.s(94.0), pad, self.s(44.0), bh), format!("{n} / 20"), Style::Center),
             pill(Id::FieldPlus, Rect::new(pad + self.s(140.0), pad, bh, bh), "＋", false),
             pill(Id::SearchCollapse, Rect::new(w - pad - bh * 2.0 - sp, pad, bh, bh), "—", false),
             pill(Id::SearchClose, Rect::new(w - pad - bh, pad, bh, bh), "✕", false),
@@ -191,10 +195,16 @@ impl App {
         }
         let content = y + pad;
         let ph = content.min(self.height - m * 2.0);
-        let x = (card.x + card.w - w - m).max(m).min(self.width - w - m);
-        let py = (card.y + m).min(self.height - ph - m).max(m);
+        // Dragged position (logical px) wins; default is card top-right.
+        let (dx, dy) = if self.settings.search_x >= 0.0 {
+            (self.settings.search_x * self.scale, self.settings.search_y * self.scale)
+        } else {
+            (card.x + card.w - w - m, card.y + m)
+        };
+        let x = dx.clamp(m.min((self.width - w).max(0.0)), (self.width - w - m).max(m.min((self.width - w).max(0.0))));
+        let py = dy.clamp(m.min((self.height - ph).max(0.0)), (self.height - ph - m).max(m.min((self.height - ph).max(0.0))));
         let max_scroll = (content - ph).max(0.0);
-        let off = self.search_scroll.min(max_scroll);
+        let off = scroll.min(max_scroll);
         for wg in &mut body {
             wg.r.y -= off;
         }
@@ -203,6 +213,10 @@ impl App {
     }
 
     pub fn settings_panel(&self) -> Panel {
+        self.settings_panel_at(self.settings_scroll)
+    }
+
+    pub fn settings_panel_at(&self, scroll: f32) -> Panel {
         use super::gfx::Style;
         let m = self.s(12.0);
         let w = self.s(420.0).min(self.width - m * 2.0);
@@ -263,6 +277,8 @@ impl App {
         };
         body.push(pill(Id::Threads, Rect::new(pad, y, inner, bh), threads, false));
         y += bh + sp;
+        section(&mut body, &mut y, "收藏按钮");
+        slider(&mut body, &mut y, 14);
         body.push(pill(Id::ResetLook, Rect::new(pad, y, inner, bh), "恢复玻璃与动画默认值", false));
         y += bh;
         let content = y + pad;
@@ -270,13 +286,45 @@ impl App {
         let top = self.main_layout().card.y;
         let ph = content.min(self.height - top - m);
         let max_scroll = (content - ph).max(0.0);
-        let off = self.settings_scroll.min(max_scroll);
+        let off = scroll.min(max_scroll);
         for wg in &mut body {
             wg.r.y -= off;
         }
         fixed.extend(body);
         let rect = Rect::new(self.width - w - m, top, w, ph);
         Panel { rect, widgets: fixed, body: Rect::new(0.0, head, w, ph - head - self.s(4.0)), max_scroll }
+    }
+
+    /// Favorite button rect (window px), clamped inside the window.
+    pub fn fav_rect(&self) -> Rect {
+        let d = self.s(self.settings.fav_size);
+        let m = self.s(20.0);
+        let (dx, dy) = if self.settings.fav_x >= 0.0 {
+            (self.settings.fav_x * self.scale, self.settings.fav_y * self.scale)
+        } else {
+            (self.width - d - m, self.height - d - m)
+        };
+        Rect::new(
+            dx.clamp(self.s(8.0), (self.width - d - self.s(8.0)).max(self.s(8.0))),
+            dy.clamp(self.s(8.0), (self.height - d - self.s(8.0)).max(self.s(8.0))),
+            d,
+            d,
+        )
+    }
+
+    /// Favorites entry pill at the sidebar bottom (window px).
+    pub fn fav_entry_rect(&self) -> Option<Rect> {
+        let sb = self.main_layout().sidebar?;
+        let pad = self.s(10.0);
+        let h = self.s(40.0);
+        Some(Rect::new(sb.x + pad, sb.y + sb.h - pad - h, sb.w - pad * 2.0, h))
+    }
+
+    /// Hover zone that reveals the favorites entry.
+    pub fn fav_entry_zone(&self) -> Option<Rect> {
+        let sb = self.main_layout().sidebar?;
+        let h = self.s(64.0);
+        Some(Rect::new(sb.x, sb.y + sb.h - h, sb.w, h))
     }
 
     /// Popup rect for a menu, kept inside the window.

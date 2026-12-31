@@ -45,7 +45,7 @@ impl App {
         self.paths.log("graphics device lost, recreating");
         self.menu = None;
         self.layers = None;
-        for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface] {
+        for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface, &mut self.fav_surface, &mut self.fav_panel_surface] {
             *s = None;
         }
         self.press = None;
@@ -80,8 +80,18 @@ impl App {
             self.panes.list = [self.gfx.surface_in(b), self.gfx.surface_in(b)];
         }
         self.press_surface = self.gfx.surface(2, 2);
+        self.fav_surface = self.gfx.surface(2, 2);
+        self.fav_panel_surface = self.gfx.surface(2, 2);
         self.search_surface = self.gfx.surface(2, 2);
+        self.panes.search_box = self.gfx.container();
+        if let Some(b) = &self.panes.search_box {
+            self.panes.search = [self.gfx.surface_in(b), self.gfx.surface_in(b)];
+        }
         self.settings_surface = self.gfx.surface(2, 2);
+        self.panes.settings_box = self.gfx.container();
+        if let Some(b) = &self.panes.settings_box {
+            self.panes.settings = [self.gfx.surface_in(b), self.gfx.surface_in(b)];
+        }
         self.menu_surface = self.gfx.surface(2, 2);
         self.toast_surface = self.gfx.surface(2, 2);
     }
@@ -105,7 +115,7 @@ impl App {
             self.settings.last_file = self.current_path.display().to_string();
         }
         self.settings.search_texts = self.fields.iter().map(|f| f.text()).collect();
-        self.settings.search_enabled = self.search_enabled.to_vec();
+        self.settings.search_enabled = self.search_enabled.clone();
         self.settings.save(&self.paths);
     }
 
@@ -124,6 +134,8 @@ impl App {
         self.layers = None;
         self.list_target = self.list_target.clamp(0.0, self.list_max());
         self.list_scroll = self.list_target;
+        self.fav_scroll = self.fav_scroll.clamp(0.0, self.fav_max_scroll());
+        self.dirty_fav = true;
         self.invalidate();
     }
 
@@ -151,6 +163,30 @@ impl App {
                         w.id != Id::Nothing && w.r.contains(lx, ly) && (!in_body || p.body.contains(lx, ly))
                     })
                     .map_or(Id::Panel, |w| w.id);
+            }
+        }
+        if self.fav_show > 0.5 && self.fav_rect().contains(x, y) {
+            return Id::FavButton;
+        }
+        if self.fav_open {
+            if let Some(e) = self.fav_entry_rect() {
+                if e.contains(x, y) {
+                    return Id::FavEntry;
+                }
+            }
+            let list = self.fav_list_rect();
+            if list.contains(x, y) {
+                let i = ((y - list.y + self.fav_scroll) / self.s(ROW_H)).floor();
+                return if i >= 0.0 && (i as usize) < self.favorites.count() { Id::FavRow(i as usize) } else { Id::Panel };
+            }
+            if self.main_layout().sidebar.is_some_and(|sb| sb.contains(x, y)) {
+                return Id::Panel;
+            }
+        } else if self.fav_entry > 0.5 {
+            if let Some(e) = self.fav_entry_rect() {
+                if e.contains(x, y) {
+                    return Id::FavEntry;
+                }
             }
         }
         let m = self.main_layout();
@@ -275,7 +311,7 @@ impl App {
             }
             Id::FieldMinus | Id::FieldPlus => {
                 let n = self.settings.search_fields;
-                self.settings.search_fields = if id == Id::FieldPlus { (n + 1).min(6) } else { n.saturating_sub(1).max(1) };
+                self.settings.search_fields = if id == Id::FieldPlus { (n + 1).min(20) } else { n.saturating_sub(1).max(1) };
                 self.focus = self.focus.filter(|&f| f < self.settings.search_fields);
                 self.run_search();
                 self.schedule_save();
@@ -322,6 +358,28 @@ impl App {
                 self.schedule_save();
             }
             Id::ResetLook => self.reset_look(),
+            Id::FavEntry => {
+                if self.fav_open {
+                    self.close_favorites();
+                } else {
+                    self.open_favorites();
+                }
+            }
+            Id::FavRow(i) => {
+                if let Some(path) = self.favorites.list().get(i).cloned() {
+                    if let Some(parent) = path.parent().map(Path::to_path_buf) {
+                        if parent == self.folder {
+                            if let Some(f) = self.paths_list.iter().position(|p| *p == path) {
+                                self.open_file(f, Want::default());
+                            }
+                        } else {
+                            self.load_folder(parent, Some(path));
+                        }
+                    }
+                    self.paint_fav_content();
+                    self.present_fav_panel();
+                }
+            }
             Id::PickBackground => return Some(Action::PickImage),
             Id::ClearBackground => self.clear_background(),
             _ => {}
@@ -349,6 +407,28 @@ impl App {
                 self.paint_menu_icon();
             }
             return None;
+        }
+        if id == Id::FavButton {
+            if self.fav_locked() {
+                return None;
+            }
+            let r = self.fav_rect();
+            self.drag = Drag::FavButton(x - r.x, y - r.y, false);
+            self.fav_last_active = Instant::now();
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            return None;
+        }
+        if self.search_open && id == Id::Panel {
+            let p = self.search_panel();
+            if y < p.rect.y + p.body.y {
+                self.drag = Drag::SearchPanel(x - p.rect.x, y - p.rect.y);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                return None;
+            }
         }
         if self.settings_open && !self.settings_panel().rect.contains(x, y) && id != Id::SettingsToggle && id != Id::Close {
             self.close_settings();
@@ -393,6 +473,18 @@ impl App {
     }
 
     fn mouse_up(&mut self) -> Option<Action> {
+        if let Drag::FavButton(_, _, moved) = self.drag {
+            self.drag = Drag::None;
+            self.fav_last_active = Instant::now();
+            if moved {
+                self.schedule_save();
+            } else if self.fav_rect().contains(self.mouse.0, self.mouse.1) {
+                self.toggle_favorite();
+            }
+            self.dirty_fav = true;
+            self.redraw();
+            return None;
+        }
         if self.drag != Drag::None {
             self.drag = Drag::None;
             self.schedule_save();
@@ -454,6 +546,25 @@ impl App {
                     self.set_slider(i, (x - p.rect.x - track.x) / track.w);
                 }
             }
+            Drag::FavButton(dx, dy, moved0) => {
+                let r = self.fav_rect();
+                let (nx, ny) = (x - dx, y - dy);
+                let moved = moved0 || (nx - r.x).abs() > self.s(4.0) || (ny - r.y).abs() > self.s(4.0);
+                self.drag = Drag::FavButton(dx, dy, moved);
+                if moved {
+                    self.settings.fav_x = nx / self.scale;
+                    self.settings.fav_y = ny / self.scale;
+                    self.fav_last_active = Instant::now();
+                    self.dirty_fav = true;
+                    self.redraw();
+                }
+            }
+            Drag::SearchPanel(dx, dy) => {
+                self.settings.search_x = (x - dx) / self.scale;
+                self.settings.search_y = (y - dy) / self.scale;
+                self.dirty_search = true;
+                self.redraw();
+            }
             Drag::None => {}
         }
     }
@@ -470,9 +581,29 @@ impl App {
                 a.moved = true;
             }
         }
+        let fav_hover = self.fav_show > 0.05 && self.fav_rect().contains(x, y);
+        if fav_hover != self.fav_hover {
+            self.fav_hover = fav_hover;
+            if fav_hover {
+                self.fav_last_active = Instant::now();
+            }
+            self.dirty_fav = true;
+            self.sync_ticker();
+        } else if fav_hover {
+            self.fav_last_active = Instant::now();
+        }
+        if (self.fav_entry_target() - self.fav_entry).abs() > 0.003
+            || (self.fav_show_target() - self.fav_show).abs() > 0.003
+        {
+            self.sync_ticker();
+        }
         let id = self.hit_test(x, y);
         if id != self.hover {
             self.hover = id;
+            if self.fav_open {
+                self.paint_fav_content();
+                self.present_fav_panel();
+            }
             if self.menu.is_some() {
                 self.paint_menu_content();
                 self.present_menu();
@@ -490,14 +621,26 @@ impl App {
     fn wheel(&mut self, x: f32, y: f32, delta: f32, ctrl: bool) {
         let notches = delta / 120.0;
         let step = notches * self.s(60.0);
-        if self.settings_open && self.settings_panel().rect.contains(x, y) {
-            let max = self.settings_panel().max_scroll;
-            self.settings_scroll = (self.settings_scroll - step).clamp(0.0, max);
-            self.dirty_settings = true;
+        if self.fav_show > 0.5 && self.fav_rect().contains(x, y) {
+            self.fav_resize(notches);
+        } else if self.settings_open && self.settings_panel().rect.contains(x, y) {
+            let p = self.settings_panel();
+            let body = crate::glass::spring::Rect::new(p.rect.x + p.body.x, p.rect.y + p.body.y, p.body.w, p.body.h);
+            if !body.contains(x, y) || !self.wheel_native(motion::Pane::Settings, -step) {
+                self.settings_scroll = (self.settings_scroll - step).clamp(0.0, p.max_scroll);
+                self.dirty_settings = true;
+            }
         } else if self.search_open && self.search_panel().rect.contains(x, y) {
-            let max = self.search_panel().max_scroll;
-            self.search_scroll = (self.search_scroll - step).clamp(0.0, max);
-            self.dirty_search = true;
+            let p = self.search_panel();
+            let body = crate::glass::spring::Rect::new(p.rect.x + p.body.x, p.rect.y + p.body.y, p.body.w, p.body.h);
+            if !body.contains(x, y) || !self.wheel_native(motion::Pane::Search, -step) {
+                self.search_scroll = (self.search_scroll - step).clamp(0.0, p.max_scroll);
+                self.dirty_search = true;
+            }
+        } else if self.fav_open && self.main_layout().sidebar.is_some_and(|sb| sb.contains(x, y)) {
+            self.fav_scroll = (self.fav_scroll - step).clamp(0.0, self.fav_max_scroll());
+            self.paint_fav_content();
+            self.present_fav_panel();
         } else if ctrl {
             self.set_font(self.settings.font_size + notches.signum());
         } else if self.main_layout().sidebar.is_some_and(|r| r.contains(x, y)) {
@@ -884,6 +1027,9 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_MOUSELEAVE_ => {
             with(|a| {
                 a.hover = Id::Nothing;
+                a.fav_hover = false;
+                a.dirty_fav = true;
+                a.sync_ticker();
                 a.dirty_search = a.search_open;
                 a.dirty_settings = a.settings_open;
                 a.redraw();
@@ -926,6 +1072,10 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_MBUTTONDOWN => {
             let (x, y) = xy(lp);
             with(|a| {
+                if a.fav_show > 0.5 && a.fav_rect().contains(x, y) {
+                    a.toggle_fav_pin();
+                    return;
+                }
                 a.end_scroll();
                 if a.autoscroll.take().is_none() && a.main_layout().view.contains(x, y) {
                     a.autoscroll = Some(Autoscroll { x, y, cy: y, sticky: false, press: Instant::now(), moved: false });
@@ -1040,7 +1190,7 @@ unsafe fn create_window(settings: &Settings) -> Result<HWND> {
             y = r.y.clamp(wa.top, (wa.bottom - h).max(wa.top));
         }
     }
-    let title = widez("glasstxtreader build 3");
+    let title = widez("glasstxtreader build 4");
     CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP,
         PCWSTR(class.as_ptr()),

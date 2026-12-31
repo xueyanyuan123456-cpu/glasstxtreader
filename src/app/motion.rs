@@ -18,6 +18,32 @@ pub const TIMER_SCROLL: usize = 7;
 pub enum Pane {
     Page,
     List,
+    Search,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum FavKind {
+    /// Star fills (true) or empties (false), glass bubble pulse.
+    Toggle(bool),
+    /// Pin (true) or unpin (false) ring pulse.
+    Pin(bool),
+}
+
+pub struct FavAnim {
+    pub kind: FavKind,
+    pub start: std::time::Instant,
+    pub dur: f32,
+}
+
+/// Favorites list morphing out of the sidebar-bottom entry (neck).
+pub struct FavPanel {
+    pub motion: crate::glass::spring::Motion,
+    pub region: Rect,
+    pub target: Rect,
+    pub pivot: Rect,
+    pub content: Layer,
+    pub icon: Layer,
 }
 
 pub struct NativeScroll {
@@ -49,6 +75,10 @@ pub struct Panes {
     pub page: [Option<Surface>; 2],
     pub list_box: Option<IDCompositionVisual2>,
     pub list: [Option<Surface>; 2],
+    pub search_box: Option<IDCompositionVisual2>,
+    pub search: [Option<Surface>; 2],
+    pub settings_box: Option<IDCompositionVisual2>,
+    pub settings: [Option<Surface>; 2],
 }
 
 /// Imported wallpaper: (file name, decoded bitmap).
@@ -226,6 +256,17 @@ impl App {
         match pane {
             Pane::Page => (self.rows.len(), self.rows_key, self.match_line, &self.terms, &self.doc_path).hash(&mut h),
             Pane::List => (self.entries.len(), &self.folder, &self.current_path).hash(&mut h),
+            Pane::Search => {
+                (self.settings.search_fields, &self.terms, self.hits.total, self.focus).hash(&mut h);
+                for f in &self.fields {
+                    f.text().hash(&mut h);
+                }
+                self.search_enabled.hash(&mut h);
+            }
+            Pane::Settings => {
+                let g = self.settings.glass;
+                (g.opacity.to_bits(), g.blur.to_bits(), g.radius.to_bits(), self.settings.card_opacity.to_bits()).hash(&mut h);
+            }
         }
         h.finish()
     }
@@ -236,18 +277,34 @@ impl App {
     pub fn list_scrolling(&self) -> bool {
         self.nscroll.as_ref().is_some_and(|s| s.pane == Pane::List)
     }
+    pub fn panel_scrolling(&self, settings: bool) -> bool {
+        self.nscroll.as_ref().is_some_and(|s| s.pane == if settings { Pane::Settings } else { Pane::Search })
+    }
 
     /// Wheel scroll as one compositor animation. False = caller should
     /// scroll the ordinary way (an overlay needs the live picture, the
     /// jump is huge, or animations are off).
     pub fn wheel_native(&mut self, pane: Pane, delta: f32) -> bool {
-        if !self.native_ok() || self.settings_open || self.search_open || self.menu.is_some() || self.autoscroll.is_some() || self.nav.is_some() {
+        let overlay_block = match pane {
+            Pane::Page | Pane::List => self.settings_open || self.search_open,
+            Pane::Search => !self.search_open,
+            Pane::Settings => !self.settings_open,
+        };
+        if !self.native_ok() || overlay_block || self.menu.is_some() || self.autoscroll.is_some() || self.nav.is_some() {
             return false;
         }
         let m = self.main_layout();
         let (view, max, current, boxv) = match pane {
             Pane::Page => (m.view, self.max_scroll(), self.scroll_y, self.panes.page_box.clone()),
             Pane::List => (m.list, self.list_max(), self.list_scroll, self.panes.list_box.clone()),
+            Pane::Search => {
+                let p = self.search_panel();
+                (Rect::new(p.rect.x + p.body.x, p.rect.y + p.body.y, p.body.w, p.body.h), p.max_scroll, self.search_scroll, self.panes.search_box.clone())
+            }
+            Pane::Settings => {
+                let p = self.settings_panel();
+                (Rect::new(p.rect.x + p.body.x, p.rect.y + p.body.y, p.body.w, p.body.h), p.max_scroll, self.settings_scroll, self.panes.settings_box.clone())
+            }
         };
         let Some(boxv) = boxv else { return false };
         if view.w < 2.0 || (pane == Pane::Page && self.rows.is_empty()) {
@@ -276,6 +333,8 @@ impl App {
         let layer = match pane {
             Pane::Page => self.page_layer(view, top, height),
             Pane::List => self.list_layer(view, top, height),
+            Pane::Search => self.panel_body_layer(false, top, height),
+            Pane::Settings => self.panel_body_layer(true, top, height),
         };
         let Some(layer) = layer else { return false };
         let speed = self.settings.anim.scroll_speed;
@@ -283,6 +342,8 @@ impl App {
         let pair = match pane {
             Pane::Page => &mut self.panes.page,
             Pane::List => &mut self.panes.list,
+            Pane::Search => &mut self.panes.search,
+            Pane::Settings => &mut self.panes.settings,
         };
         let [a, b] = pair;
         let (Some(a), Some(b)) = (a, b) else { return false };
@@ -304,6 +365,8 @@ impl App {
                 self.list_scroll = to;
                 self.list_target = to;
             }
+            Pane::Search => self.search_scroll = to,
+            Pane::Settings => self.settings_scroll = to,
         }
         let key = self.scroll_key(pane);
         self.nscroll = Some(NativeScroll { pane, from, to, start: std::time::Instant::now(), speed, key, front: back });
@@ -317,8 +380,18 @@ impl App {
     /// Called before drawing: give up the hand-off if the picture changed.
     pub fn check_scroll(&mut self) {
         let stale = self.nscroll.as_ref().is_some_and(|s| {
-            let now = if s.pane == Pane::Page { self.scroll_y } else { self.list_scroll };
-            now != s.to || self.scroll_key(s.pane) != s.key || self.search_open || self.settings_open || self.menu.is_some()
+            let now = match s.pane {
+                Pane::Page => self.scroll_y,
+                Pane::List => self.list_scroll,
+                Pane::Search => self.search_scroll,
+                Pane::Settings => self.settings_scroll,
+            };
+            let overlay = match s.pane {
+                Pane::Page | Pane::List => self.search_open || self.settings_open,
+                Pane::Search => !self.search_open,
+                Pane::Settings => !self.settings_open,
+            };
+            now != s.to || self.scroll_key(s.pane) != s.key || overlay || self.menu.is_some()
         });
         if stale {
             self.end_scroll();
@@ -333,11 +406,211 @@ impl App {
         self.redraw();
         self.render();
         let _ = unsafe { DwmFlush() };
-        let pair = if s.pane == Pane::Page { &self.panes.page } else { &self.panes.list };
+        if s.pane == Pane::Search {
+            self.dirty_search = self.search_open;
+        }
+        if s.pane == Pane::Settings {
+            self.dirty_settings = self.settings_open;
+        }
+        let pair = match s.pane {
+            Pane::Page => &self.panes.page,
+            Pane::List => &self.panes.list,
+            Pane::Search => &self.panes.search,
+            Pane::Settings => &self.panes.settings,
+        };
         for surface in pair.iter().flatten() {
             self.gfx.set_opacity(surface, 0.0);
         }
         self.gfx.commit();
+    }
+
+
+    // ------------------------------------------------------ favorites
+    pub fn fav_locked(&self) -> bool {
+        self.fav_anim.is_some()
+    }
+
+    pub fn fav_is_current(&self) -> bool {
+        !self.current_path.as_os_str().is_empty() && self.favorites.contains(&self.current_path)
+    }
+
+    pub fn fav_show_target(&self) -> f32 {
+        if self.settings.fav_pinned
+            || self.fav_hover
+            || self.fav_locked()
+            || matches!(self.drag, super::Drag::FavButton(..))
+            || self.fav_last_active.elapsed().as_secs_f32() < self.settings.fav_hide_delay
+        {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    pub fn fav_entry_target(&self) -> f32 {
+        if self.fav_open {
+            return 1.0;
+        }
+        let (x, y) = self.mouse;
+        let in_zone = self.fav_entry_zone().is_some_and(|r| r.contains(x, y));
+        if in_zone && self.main_layout().sidebar.is_some() {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    fn start_fav_anim(&mut self, kind: FavKind) {
+        if self.settings.anim.enabled {
+            self.fav_anim = Some(FavAnim {
+                kind,
+                start: std::time::Instant::now(),
+                dur: (self.settings.anim.duration * 1.7).max(0.25),
+            });
+        }
+        self.dirty_fav = true;
+        self.sync_ticker();
+    }
+
+    pub fn toggle_favorite(&mut self) {
+        if self.fav_locked() || self.current_path.as_os_str().is_empty() {
+            return;
+        }
+        let on = self.favorites.toggle(&self.current_path.clone());
+        let _ = self.favorites.save(&self.paths.favorites_file());
+        self.fav_last_active = std::time::Instant::now();
+        self.start_fav_anim(FavKind::Toggle(on));
+        self.redraw();
+    }
+
+    pub fn toggle_fav_pin(&mut self) {
+        if self.fav_locked() {
+            return;
+        }
+        self.settings.fav_pinned = !self.settings.fav_pinned;
+        self.fav_last_active = std::time::Instant::now();
+        self.start_fav_anim(FavKind::Pin(self.settings.fav_pinned));
+        self.schedule_save();
+        self.redraw();
+    }
+
+    pub fn fav_resize(&mut self, notches: f32) {
+        if self.fav_locked() {
+            return;
+        }
+        let v = (self.settings.fav_size + notches * 4.0).clamp(36.0, 96.0);
+        if v != self.settings.fav_size {
+            self.settings.fav_size = v;
+            self.fav_last_active = std::time::Instant::now();
+            self.dirty_fav = true;
+            self.schedule_save();
+            self.redraw();
+        }
+    }
+
+    pub fn open_favorites(&mut self) {
+        if self.fav_open {
+            return;
+        }
+        let Some(sb) = self.main_layout().sidebar else { return };
+        let Some(entry) = self.fav_entry_rect() else { return };
+        self.end_scroll();
+        self.fav_open = true;
+        self.fav_scroll = 0.0;
+        let m = self.s(24.0);
+        let region = Rect::new((sb.x - m).max(0.0), (sb.y - m).max(0.0), sb.w + m * 2.0, sb.h + m * 2.0);
+        let (Ok(content), Ok(icon)) = (
+            self.gfx.gpu.layer(sb.w as u32, sb.h as u32),
+            self.gfx.gpu.layer(entry.w as u32, entry.h as u32),
+        ) else {
+            return;
+        };
+        let a = self.settings.anim;
+        let mut motion = crate::glass::spring::Motion::new(true, a.duration);
+        motion.damping = a.damping;
+        if !a.enabled || !a.morph_menu {
+            motion.finish();
+        }
+        self.fav_panel = Some(FavPanel { motion, region, target: sb, pivot: entry, content, icon });
+        self.paint_fav_icon();
+        self.paint_fav_content();
+        self.present_fav_panel();
+        if let Some(s) = &self.fav_panel_surface {
+            self.gfx.place(s, region.x, region.y, 1.0);
+        }
+        self.sync_ticker();
+        self.redraw();
+    }
+
+    pub fn close_favorites(&mut self) {
+        if !self.fav_open {
+            return;
+        }
+        self.fav_open = false;
+        // Return to the folder of the currently open file.
+        if let Some(parent) = self.current_path.parent().map(|p| p.to_path_buf()) {
+            if parent != self.folder && parent.is_dir() {
+                let want = Some(self.current_path.clone());
+                self.load_folder(parent, want);
+            }
+        }
+        let a = self.settings.anim;
+        match &mut self.fav_panel {
+            Some(p) if a.enabled && a.morph_menu && p.motion.opening() => {
+                p.motion.retarget(false);
+                self.sync_ticker();
+            }
+            _ => self.drop_fav_panel(),
+        }
+        self.redraw();
+    }
+
+    pub fn drop_fav_panel(&mut self) {
+        if self.fav_panel.take().is_some() {
+            if let Some(s) = &self.fav_panel_surface {
+                self.gfx.place(s, 0.0, 0.0, 0.0);
+            }
+            self.redraw();
+        }
+    }
+
+    pub fn step_fav(&mut self, dt: f32) {
+        let k = 1.0 - (-dt * 14.0).exp();
+        let (show_t, entry_t) = (self.fav_show_target(), self.fav_entry_target());
+        if (show_t - self.fav_show).abs() > 0.003 {
+            self.fav_show += (show_t - self.fav_show) * k;
+            self.dirty_fav = true;
+        } else if self.fav_show != show_t {
+            self.fav_show = show_t;
+            self.dirty_fav = true;
+        }
+        if (entry_t - self.fav_entry).abs() > 0.003 {
+            self.fav_entry += (entry_t - self.fav_entry) * k;
+            self.redraw();
+        } else if self.fav_entry != entry_t {
+            self.fav_entry = entry_t;
+            self.redraw();
+        }
+        if let Some(a) = &self.fav_anim {
+            if a.start.elapsed().as_secs_f32() >= a.dur {
+                self.fav_anim = None;
+            }
+            self.dirty_fav = true;
+        }
+        let mut drop_panel = false;
+        if let Some(p) = &mut self.fav_panel {
+            if !p.motion.settled() {
+                p.motion.advance(dt);
+                if p.motion.settled() {
+                    p.motion.finish();
+                    drop_panel = !p.motion.opening();
+                }
+                self.present_fav_panel();
+            }
+        }
+        if drop_panel {
+            self.drop_fav_panel();
+        }
     }
 
     // ------------------------------------------------------ wallpaper

@@ -96,6 +96,7 @@ impl App {
             // What lies behind the floating glass changed.
             self.dirty_search = self.search_open;
             self.dirty_settings = self.settings_open;
+            self.dirty_fav = true;
             self.dirty_main = false;
         }
         self.layers = Some(l);
@@ -108,6 +109,9 @@ impl App {
         }
         if std::mem::take(&mut self.dirty_settings) && self.settings_open {
             self.show_panel(true, None);
+        }
+        if std::mem::take(&mut self.dirty_fav) {
+            self.draw_fav();
         }
     }
 
@@ -127,6 +131,7 @@ impl App {
         if m.sidebar.is_some() && self.nav.is_none() {
             self.draw_list(m.list);
         }
+        self.draw_fav_entry();
         if let Some(sp) = m.splitter {
             let h = self.s(if self.hover == Id::Splitter { 80.0 } else { 40.0 });
             gfx.fill(Rect::new(sp.x + sp.w / 2.0 - self.s(2.0), self.height / 2.0 - h / 2.0, self.s(4.0), h), self.s(2.0), rgb(t.ink, 0.22));
@@ -399,17 +404,20 @@ impl App {
         let layer = self.cached_layer(self.settings_open as usize, p.rect.w, p.rect.h)?;
         let g = self.settings.glass;
         self.gfx.glass(&layer, &l.scene_back, p.rect, g.radius, &g, self.theme(), true, (self.width, self.height));
+        let scrolling = self.panel_scrolling(self.settings_open);
         self.gfx.over(&layer, || {
             let top = p.body.y;
             for w in p.widgets.iter().filter(|w| w.r.y + w.r.h <= top) {
                 self.draw_widget(w);
             }
-            self.gfx.clip(p.body);
-            for w in p.widgets.iter().filter(|w| w.r.y + w.r.h > top) {
-                self.draw_widget(w);
+            if !scrolling {
+                self.gfx.clip(p.body);
+                for w in p.widgets.iter().filter(|w| w.r.y + w.r.h > top) {
+                    self.draw_widget(w);
+                }
+                self.gfx.unclip();
             }
-            self.gfx.unclip();
-            if p.max_scroll > 0.0 {
+            if p.max_scroll > 0.0 && !scrolling {
                 let th = p.body.h * p.body.h / (p.body.h + p.max_scroll);
                 let off = self.panel_offset(p);
                 let y = p.body.y + (p.body.h - th) * off / p.max_scroll;
@@ -432,7 +440,7 @@ impl App {
             self.device_lost |= !self.gfx.present(s, &layer);
             if animate.is_some() {
                 self.gfx.animate_in(s, p.rect.x, p.rect.y, &self.settings.anim);
-            } else if self.drag == super::Drag::None {
+            } else if self.drag == super::Drag::None || matches!(self.drag, super::Drag::SearchPanel(..)) {
                 // Keep position in step with the window without restarting
                 // an animation that may still be running.
                 self.gfx.move_to(s, p.rect.x, p.rect.y);
@@ -470,6 +478,273 @@ impl App {
             self.device_lost |= !self.gfx.present(s, &layer);
             self.gfx.place(s, r.x, r.y, 0.0);
             self.gfx.fade(s, &[(0.0, 0.0), (0.06, 1.0), (0.45, 1.0), (0.6, 0.0)]);
+        }
+    }
+
+
+    // ------------------------------------------------------ favorites
+    /// Body-only picture for native panel scrolling (transparent, the
+    /// glass panel surface underneath provides the backdrop).
+    pub fn panel_body_layer(&self, settings: bool, top: f32, height: f32) -> Option<crate::glass::renderer::Layer> {
+        let p = if settings { self.settings_panel_at(0.0) } else { self.search_panel_at(0.0) };
+        let layer = self.gfx.gpu.layer(p.body.w as u32, height as u32).ok()?;
+        self.gfx.paint(&layer, || {
+            self.gfx.clip(Rect::new(0.0, 0.0, p.body.w, height));
+            for w in p.widgets.iter().filter(|w| w.r.y + w.r.h > p.body.y) {
+                let local = Widget {
+                    id: w.id,
+                    r: Rect::new(w.r.x - p.body.x, w.r.y - p.body.y - top, w.r.w, w.r.h),
+                    kind: match &w.kind {
+                        Kind::Pill(s, a) => Kind::Pill(s.clone(), *a),
+                        Kind::Label(s, st) => Kind::Label(s.clone(), *st),
+                        Kind::Slider(a, b, f) => Kind::Slider(a.clone(), b.clone(), *f),
+                        Kind::Field(i) => Kind::Field(*i),
+                        Kind::Swatch(i) => Kind::Swatch(*i),
+                    },
+                };
+                self.draw_widget(&local);
+            }
+            self.gfx.unclip();
+        });
+        Some(layer)
+    }
+
+    fn draw_fav_entry(&self) {
+        if self.fav_open || self.fav_entry <= 0.003 {
+            return;
+        }
+        let Some(r) = self.fav_entry_rect() else { return };
+        let t = self.theme();
+        let a = self.fav_entry.clamp(0.0, 1.0);
+        let r = Rect::new(r.x, r.y + (1.0 - a) * self.s(18.0), r.w, r.h);
+        let radius = self.s(self.settings.glass.radius).min(r.h / 2.0);
+        let hover = self.hover == Id::FavEntry;
+        self.gfx.fill(r, radius, rgb(0xFFFFFF, (if t.dark { 0.14 } else { 0.55 }) * a + if hover { 0.12 } else { 0.0 }));
+        self.gfx.stroke(r, radius, rgb(0xFFFFFF, (if t.dark { 0.25 } else { 0.85 }) * a));
+        self.gfx.star(r.x + self.s(22.0), r.y + r.h / 2.0, self.s(8.0), rgb(0xF5B301, a), true, self.s(1.4));
+        self.gfx.text(
+            &format!("收藏夹 · {} 个", self.favorites.count()),
+            Rect::new(r.x + self.s(38.0), r.y, r.w - self.s(48.0), r.h),
+            Style::Bold,
+            rgb(t.ink, 0.95 * a),
+        );
+    }
+
+    /// Favorite button layer: glass circle (settings.glass) + star.
+    pub fn fav_layer(&self) -> Option<(crate::glass::renderer::Layer, Rect)> {
+        let l = self.layers.as_ref()?;
+        let btn = self.fav_rect();
+        let margin = btn.w * 0.5;
+        let region = Rect::new(btn.x - margin, btn.y - margin, btn.w + margin * 2.0, btn.h + margin * 2.0);
+        let layer = self.cached_layer(3, region.w, region.h)?;
+        let g = self.settings.glass;
+        let t = self.theme();
+        // Appear/disappear: springy scale + rise (apple-style), driven by
+        // fav_show; toggle/pin add a bubble pulse on top.
+        let show = self.fav_show.clamp(0.0, 1.0);
+        let mut scale = 0.55 + 0.45 * show;
+        let mut bubble: Option<(f32, f32, bool)> = None; // radius frac, alpha, expanding
+        if let Some(a) = &self.fav_anim {
+            let u = (a.start.elapsed().as_secs_f32() / a.dur).clamp(0.0, 1.0);
+            let spring = crate::glass::spring::step_response(u * self.settings.anim.duration * 2.0, self.settings.anim.duration, self.settings.anim.damping);
+            scale *= 0.86 + 0.14 * spring;
+            bubble = Some(match a.kind {
+                super::motion::FavKind::Toggle(true) | super::motion::FavKind::Pin(true) => (0.2 + 0.75 * u, (1.0 - u) * 0.8, true),
+                _ => (0.95 - 0.75 * u, (1.0 - u) * 0.8, false),
+            });
+        }
+        let d = btn.w * scale;
+        let cx = region.w / 2.0;
+        let cy = region.h / 2.0 + (1.0 - show) * self.s(14.0);
+        let shape = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
+        let opacity = (g.opacity + 0.30).min(0.92);
+        let glass = GlassParams {
+            client: region.array(),
+            shape: shape.array(),
+            frame_radius_unit: [self.width, self.height, d / 2.0, self.scale],
+            look: [if t.dark { 0.35 } else { 0.0 }, 1.0, g.refraction, g.dispersion],
+            tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
+            extra: [g.vibrancy, g.rim, g.lens, 0.0],
+        };
+        let _ = self.gfx.fx.draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Rest);
+        self.gfx.over(&layer, || {
+            if let Some((frac, alpha, _)) = bubble {
+                self.gfx.ring(cx, cy, d / 2.0 * frac + self.s(2.0), rgb(0xF5B301, alpha), self.s(2.0));
+            }
+            let on = self.fav_is_current();
+            let star_r = d * 0.30;
+            if on {
+                self.gfx.star(cx, cy, star_r, rgb(0xF5B301, show), true, self.s(1.6));
+            } else {
+                self.gfx.star(cx, cy, star_r, rgb(t.ink, 0.85 * show), false, self.s(1.8));
+            }
+            if self.settings.fav_pinned {
+                // Pin dot at the rim.
+                let pr = self.s(3.5);
+                self.gfx.fill(Rect::new(cx + d * 0.30, cy - d * 0.42, pr * 2.0, pr * 2.0), pr, rgb(t.accent, show));
+            }
+        });
+        Some((layer, region))
+    }
+
+    pub fn draw_fav(&mut self) {
+        if self.fav_show <= 0.003 && self.fav_anim.is_none() {
+            if let Some(s) = &self.fav_surface {
+                self.gfx.place(s, 0.0, 0.0, 0.0);
+            }
+            return;
+        }
+        let Some((layer, region)) = self.fav_layer() else { return };
+        if let Some(s) = &mut self.fav_surface {
+            self.device_lost |= !self.gfx.present(s, &layer);
+            self.gfx.place(s, region.x, region.y, self.fav_show.clamp(0.0, 1.0));
+        }
+    }
+
+    pub fn paint_fav_icon(&self) {
+        let (Some(panel), Some(l)) = (&self.fav_panel, &self.layers) else { return };
+        let e = panel.pivot;
+        self.gfx.paint(&panel.icon, || {
+            self.gfx.image(&l.chrome, -e.x, -e.y);
+            let t = self.theme();
+            let r = Rect::new(0.0, 0.0, e.w, e.h);
+            let radius = self.s(self.settings.glass.radius).min(r.h / 2.0);
+            self.gfx.fill(r, radius, rgb(0xFFFFFF, if t.dark { 0.14 } else { 0.55 }));
+            self.gfx.stroke(r, radius, rgb(0xFFFFFF, if t.dark { 0.25 } else { 0.85 }));
+            self.gfx.star(self.s(22.0), r.h / 2.0, self.s(8.0), rgb(0xF5B301, 1.0), true, self.s(1.4));
+            self.gfx.text(
+                &format!("收藏夹 · {} 个", self.favorites.count()),
+                Rect::new(self.s(38.0), 0.0, r.w - self.s(48.0), r.h),
+                Style::Bold,
+                rgb(t.ink, 0.95),
+            );
+        });
+    }
+
+    /// Favorites list content (no glass; the morph shader adds it).
+    pub fn paint_fav_content(&self) {
+        let Some(panel) = &self.fav_panel else { return };
+        let t = self.theme();
+        let (w, h) = (panel.target.w, panel.target.h);
+        let pad = self.s(10.0);
+        self.gfx.paint(&panel.content, || {
+            self.gfx.text("收藏夹", Rect::new(pad + self.s(4.0), pad, w - pad * 2.0, self.s(28.0)), Style::Title, rgb(t.ink, 0.95));
+            self.gfx.text(
+                &format!("{} 个收藏 · 点条目打开", self.favorites.count()),
+                Rect::new(pad + self.s(4.0), pad + self.s(28.0), w - pad * 2.0, self.s(20.0)),
+                Style::Small,
+                rgb(t.ink, 0.6),
+            );
+            let list = self.fav_list_rect();
+            self.gfx.clip(Rect::new(0.0, list.y - panel.target.y, w, list.h));
+            if self.favorites.count() == 0 {
+                self.gfx.text("还没有收藏，点右下角星星收藏当前文件", Rect::new(pad, list.y - panel.target.y, w - pad * 2.0, self.s(40.0)), Style::Center, rgb(t.ink, 0.55));
+            }
+            for (i, path) in self.favorites.list().iter().enumerate() {
+                let r = self.fav_row_rect(i);
+                let local = Rect::new(r.x - panel.target.x, r.y - panel.target.y, r.w, r.h);
+                if local.y + local.h < list.y - panel.target.y || local.y > list.y - panel.target.y + list.h {
+                    continue;
+                }
+                let current = *path == self.current_path;
+                if current {
+                    self.gfx.fill(local, self.s(12.0), rgb(t.accent, 0.22));
+                    self.gfx.stroke(local, self.s(12.0), rgb(t.accent, 0.55));
+                } else if self.hover == Id::FavRow(i) {
+                    self.gfx.fill(local, self.s(12.0), rgb(t.ink, 0.09));
+                }
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+                self.gfx.star(local.x + self.s(16.0), local.y + local.h / 2.0, self.s(7.0), rgb(0xF5B301, 1.0), true, self.s(1.2));
+                self.gfx.text(&name, Rect::new(local.x + self.s(30.0), local.y + self.s(4.0), local.w - self.s(40.0), self.s(22.0)), Style::Ui, rgb(t.ink, 0.95));
+                let parent = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                self.gfx.text(&parent, Rect::new(local.x + self.s(30.0), local.y + self.s(26.0), local.w - self.s(40.0), self.s(18.0)), Style::Small, rgb(t.ink, 0.55));
+            }
+            self.gfx.unclip();
+            // Entry stays fixed at the bottom while favorites are open.
+            if let Some(e) = self.fav_entry_rect() {
+                let local = Rect::new(e.x - panel.target.x, e.y - panel.target.y, e.w, e.h);
+                let radius = self.s(self.settings.glass.radius).min(local.h / 2.0);
+                self.gfx.fill(local, radius, rgb(t.accent, 0.85));
+                self.gfx.star(local.x + self.s(22.0), local.y + local.h / 2.0, self.s(8.0), rgb(0xFFFFFF, 1.0), true, self.s(1.4));
+                self.gfx.text("收藏夹 · 再点关闭", Rect::new(local.x + self.s(38.0), local.y, local.w - self.s(48.0), local.h), Style::Bold, rgb(0xFFFFFF, 1.0));
+            }
+            let _ = h;
+        });
+    }
+
+    pub fn fav_list_rect(&self) -> Rect {
+        let sb = self.main_layout().sidebar.unwrap_or_default();
+        let pad = self.s(10.0);
+        let top = sb.y + pad + self.s(52.0);
+        let bottom = sb.y + sb.h - pad - self.s(48.0);
+        Rect::new(sb.x + pad, top, sb.w - pad * 2.0, (bottom - top).max(1.0))
+    }
+
+    pub fn fav_row_rect(&self, i: usize) -> Rect {
+        let list = self.fav_list_rect();
+        Rect::new(list.x, list.y + i as f32 * self.s(ROW_H) - self.fav_scroll + self.s(2.0), list.w - self.s(8.0), self.s(ROW_H) - self.s(4.0))
+    }
+
+    pub fn fav_max_scroll(&self) -> f32 {
+        (self.favorites.count() as f32 * self.s(ROW_H) - self.fav_list_rect().h).max(0.0)
+    }
+
+    /// One morph frame (neck), shared by menus and the favorites panel.
+    pub fn morph_layer(
+        &self,
+        region: Rect,
+        target: Rect,
+        pivot: Rect,
+        motion: &Motion,
+        content: &crate::glass::renderer::Layer,
+        icon: &crate::glass::renderer::Layer,
+        slot: usize,
+    ) -> Option<crate::glass::renderer::Layer> {
+        let l = self.layers.as_ref()?;
+        let local = |r: Rect| Rect::new(r.x - region.x, r.y - region.y, r.w, r.h);
+        let f = motion.frame(&Geometry {
+            target: local(target),
+            pivot: local(pivot),
+            has_source: true,
+            target_radius: self.s(self.settings.glass.radius.min(20.0)),
+            scale: self.scale,
+        });
+        let g = self.settings.glass;
+        let t = self.theme();
+        let opacity = (g.opacity + 0.30).min(0.92);
+        let glass = GlassParams {
+            client: region.array(),
+            shape: [0.0; 4],
+            frame_radius_unit: [self.width, self.height, f.popup_radius, self.scale],
+            look: [if t.dark { 0.35 } else { 0.0 }, 1.0, g.refraction, g.dispersion],
+            tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
+            extra: [g.vibrancy, g.rim, g.lens, 0.0],
+        };
+        let morph = MorphParams {
+            pop_box: f.popup.array(),
+            src_box: f.source.array(),
+            radii_field: [f.popup_radius, f.source_radius, f.field, f.lens],
+            content_look: [f.opacity, f.content_blur, f.lens_blur, f.popup_scale],
+            content_size: [content.w as f32, content.h as f32, icon.w as f32, icon.h as f32],
+            fade: [f.alpha, 0.0, 0.0, 0.0],
+        };
+        let layer = self.cached_layer(slot, region.w, region.h)?;
+        self.gfx
+            .fx
+            .draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Morph { params: &morph, content, icon })
+            .ok()?;
+        Some(layer)
+    }
+
+    pub fn fav_panel_layer(&self) -> Option<crate::glass::renderer::Layer> {
+        let p = self.fav_panel.as_ref()?;
+        self.morph_layer(p.region, p.target, p.pivot, &p.motion, &p.content, &p.icon, 4)
+    }
+
+    pub fn present_fav_panel(&mut self) {
+        let Some(layer) = self.fav_panel_layer() else { return };
+        if let Some(s) = &mut self.fav_panel_surface {
+            self.device_lost |= !self.gfx.present(s, &layer);
         }
     }
 
@@ -547,40 +822,7 @@ impl App {
     /// every pixel from the GPU shader.
     pub fn menu_layer(&self) -> Option<crate::glass::renderer::Layer> {
         let menu = self.menu.as_ref()?;
-        let l = self.layers.as_ref()?;
-        let (reg, t) = (menu.region, self.theme());
-        let local = |r: Rect| Rect::new(r.x - reg.x, r.y - reg.y, r.w, r.h);
-        let f = menu.motion.frame(&Geometry {
-            target: local(menu.rect),
-            pivot: local(menu.anchor),
-            has_source: true,
-            target_radius: self.s(self.settings.glass.radius.min(20.0)),
-            scale: self.scale,
-        });
-        let g = self.settings.glass;
-        let opacity = (g.opacity + 0.30).min(0.92);
-        let glass = GlassParams {
-            client: reg.array(),
-            shape: [0.0; 4],
-            frame_radius_unit: [self.width, self.height, f.popup_radius, self.scale],
-            look: [if t.dark { 0.35 } else { 0.0 }, 1.0, g.refraction, g.dispersion],
-            tint: if t.dark { [0.10, 0.11, 0.15, opacity] } else { [1.0, 1.0, 1.0, opacity] },
-            extra: [g.vibrancy, g.rim, g.lens, 0.0],
-        };
-        let morph = MorphParams {
-            pop_box: f.popup.array(),
-            src_box: f.source.array(),
-            radii_field: [f.popup_radius, f.source_radius, f.field, f.lens],
-            content_look: [f.opacity, f.content_blur, f.lens_blur, f.popup_scale],
-            content_size: [menu.content.w as f32, menu.content.h as f32, menu.icon.w as f32, menu.icon.h as f32],
-            fade: [f.alpha, 0.0, 0.0, 0.0],
-        };
-        let layer = self.cached_layer(2, reg.w, reg.h)?;
-        self.gfx
-            .fx
-            .draw(&self.gfx.gpu, &layer.tex, &l.scene_back, &glass, Pass::Morph { params: &morph, content: &menu.content, icon: &menu.icon })
-            .ok()?;
-        Some(layer)
+        self.morph_layer(menu.region, menu.rect, menu.anchor, &menu.motion, &menu.content, &menu.icon, 2)
     }
 
     pub fn present_menu(&mut self) {

@@ -1,4 +1,4 @@
-//! glasstxtreader build 3. UI thread only draws and reacts; folder
+//! glasstxtreader build 4. UI thread only draws and reacts; folder
 //! listing, file loading and search run on worker threads.
 
 mod draw;
@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 3;
+pub const BUILD: u32 = 4;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -75,6 +75,9 @@ pub enum Id {
     PickBackground,
     ClearBackground,
     MenuItem(usize),
+    FavButton,
+    FavEntry,
+    FavRow(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,6 +155,10 @@ pub enum Drag {
     Scrollbar,
     ListScrollbar,
     Slider(usize),
+    /// Grab offset inside the favorite button + whether it moved.
+    FavButton(f32, f32, bool),
+    /// Grab offset inside the search panel header.
+    SearchPanel(f32, f32),
 }
 
 pub struct SliderInfo {
@@ -222,6 +229,9 @@ pub struct App {
     pub settings_surface: Option<Surface>,
     pub menu_surface: Option<Surface>,
     pub toast_surface: Option<Surface>,
+    pub fav_surface: Option<Surface>,
+    pub fav_panel_surface: Option<Surface>,
+    pub dirty_fav: bool,
     pub dirty_chrome: bool,
     pub dirty_main: bool,
     pub dirty_search: bool,
@@ -279,8 +289,8 @@ pub struct App {
     pub search_open: bool,
     pub search_collapsed: bool,
     pub search_scroll: f32,
-    pub fields: [Field; 6],
-    pub search_enabled: [bool; 6],
+    pub fields: Vec<Field>,
+    pub search_enabled: Vec<bool>,
     pub terms: Vec<String>,
     pub hits: Hits,
     pub match_line: Option<usize>,
@@ -293,8 +303,19 @@ pub struct App {
     pub settings_scroll: f32,
     pub menu: Option<Menu>,
     pub toast: Option<String>,
+    // favorites
+    pub favorites: crate::favorites::FavoritesStore,
+    /// 0 = hidden, 1 = fully shown (auto-hide mode).
+    pub fav_show: f32,
+    pub fav_anim: Option<motion::FavAnim>,
+    pub fav_hover: bool,
+    pub fav_last_active: Instant,
+    pub fav_open: bool,
+    pub fav_entry: f32,
+    pub fav_panel: Option<motion::FavPanel>,
+    pub fav_scroll: f32,
     /// Reused overlay textures: search, settings, menu.
-    pub panel_cache: std::cell::RefCell<[Option<Layer>; 3]>,
+    pub panel_cache: std::cell::RefCell<[Option<Layer>; 5]>,
 }
 
 impl App {
@@ -316,14 +337,15 @@ impl App {
                 post(h, WM_APP_MSG);
             }
         });
-        let mut fields: [Field; 6] = Default::default();
+        let mut fields: Vec<Field> = (0..20).map(|_| Field::default()).collect();
         for (f, t) in fields.iter_mut().zip(&settings.search_texts) {
             f.set(t);
         }
-        let mut search_enabled = [true; 6];
+        let mut search_enabled = vec![true; 20];
         for (e, v) in search_enabled.iter_mut().zip(&settings.search_enabled) {
             *e = *v;
         }
+        let favorites = crate::favorites::FavoritesStore::load(&paths.favorites_file());
         let scale = gfx.scale;
         Self {
             hwnd,
@@ -339,6 +361,9 @@ impl App {
             settings_surface: None,
             menu_surface: None,
             toast_surface: None,
+            fav_surface: None,
+            fav_panel_surface: None,
+            dirty_fav: true,
             dirty_chrome: true,
             dirty_main: true,
             dirty_search: false,
@@ -403,6 +428,15 @@ impl App {
             settings_scroll: 0.0,
             menu: None,
             toast: None,
+            favorites,
+            fav_show: 1.0,
+            fav_anim: None,
+            fav_hover: false,
+            fav_last_active: Instant::now(),
+            fav_open: false,
+            fav_entry: 0.0,
+            fav_panel: None,
+            fav_scroll: 0.0,
         }
     }
 
@@ -987,6 +1021,7 @@ impl App {
             10 => ("阻尼(越小越弹)", a.damping, 0.4, 1.0, 0.01),
             11 => ("滚动跟手速度", a.scroll_speed, 6.0, 60.0, 1.0),
             13 => ("正文卡片不透明度", self.settings.card_opacity, 0.3, 1.0, 0.02),
+            14 => ("收藏按钮消隐延迟 秒", self.settings.fav_hide_delay, 0.2, 5.0, 0.1),
             _ => ("正文宽度(字)", self.settings.text_width, 0.0, 90.0, 2.0),
         };
         let text = if i == 12 && value < 1.0 {
@@ -1022,6 +1057,7 @@ impl App {
             10 => a.damping = v,
             11 => a.scroll_speed = v,
             13 => self.settings.card_opacity = v,
+            14 => self.settings.fav_hide_delay = v,
             _ => {
                 self.settings.text_width = v;
                 self.rebuild_rows();
@@ -1109,6 +1145,11 @@ impl App {
             || (self.list_target - self.list_scroll).abs() > 0.3
             || self.autoscroll.is_some()
             || self.menu.as_ref().is_some_and(|m| !m.motion.settled())
+            || self.fav_anim.is_some()
+            || self.fav_panel.as_ref().is_some_and(|p| !p.motion.settled())
+            || (self.fav_entry_target() - self.fav_entry).abs() > 0.003
+            || (self.fav_show_target() - self.fav_show).abs() > 0.003
+            || (!self.settings.fav_pinned && self.fav_show > 0.003)
     }
 
     /// Run the frame ticker only while something is moving.
@@ -1150,6 +1191,7 @@ impl App {
             }
         }
         self.step_menu(dt);
+        self.step_fav(dt);
     }
 }
 

@@ -42,6 +42,10 @@ impl PortablePaths {
         self.data.join("settings.json")
     }
 
+    pub fn favorites_file(&self) -> PathBuf {
+        self.data.join("favorites.txt")
+    }
+
     pub fn ensure_dirs(&self) {
         for d in [&self.data, &self.cache, &self.logs, &self.tmp] {
             let _ = std::fs::create_dir_all(d);
@@ -98,6 +102,16 @@ pub struct Settings {
     pub search_texts: Vec<String>,
     pub search_enabled: Vec<bool>,
     pub search_all_files: bool,
+    /// Search panel position in logical px (-1 = default top-right).
+    pub search_x: f32,
+    pub search_y: f32,
+    /// Favorite button: diameter in logical px, position (-1 = default
+    /// bottom-right), pinned vs auto-hide, hide delay in seconds.
+    pub fav_size: f32,
+    pub fav_x: f32,
+    pub fav_y: f32,
+    pub fav_pinned: bool,
+    pub fav_hide_delay: f32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -172,6 +186,13 @@ impl Default for Settings {
             search_texts: Vec::new(),
             search_enabled: Vec::new(),
             search_all_files: true,
+            search_x: -1.0,
+            search_y: -1.0,
+            fav_size: 52.0,
+            fav_x: -1.0,
+            fav_y: -1.0,
+            fav_pinned: true,
+            fav_hide_delay: 1.2,
         }
     }
 }
@@ -185,7 +206,9 @@ impl Settings {
         s.font_size = s.font_size.clamp(10.0, 96.0);
         s.line_spacing = s.line_spacing.clamp(1.0, 3.0);
         s.side_w = s.side_w.clamp(190.0, 900.0);
-        s.search_fields = s.search_fields.clamp(1, 6);
+        s.search_fields = s.search_fields.clamp(1, 20);
+        s.fav_size = s.fav_size.clamp(36.0, 96.0);
+        s.fav_hide_delay = s.fav_hide_delay.clamp(0.2, 5.0);
         s.card_opacity = s.card_opacity.clamp(0.3, 1.0);
         let g = &mut s.glass;
         g.opacity = g.opacity.clamp(0.0, 0.95);
