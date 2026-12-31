@@ -44,10 +44,13 @@ fn save(app: &mut App, path: &Path) {
     if app.search_open {
         let p = app.search_panel();
         floats.extend(app.panel_layer(&p).map(|l| (l, p.rect)));
+        floats.extend(app.panel_header_layer(false, &p).map(|l| (l, Rect::new(p.rect.x, p.rect.y, p.rect.w, p.body.y))));
     }
     if app.settings_open {
         let p = app.settings_panel();
         floats.extend(app.panel_layer(&p).map(|l| (l, p.rect)));
+        // Header strip composited above body, as on screen.
+        floats.extend(app.panel_header_layer(true, &p).map(|l| (l, Rect::new(p.rect.x, p.rect.y, p.rect.w, p.body.y))));
     }
     if let Some((l, r)) = app.fav_layer() {
         // Resident star layer on top of the glass (build 8: the

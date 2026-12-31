@@ -816,10 +816,10 @@ impl App {
     /// Header strip (glass + title + close) on its own surface
     /// stacked above the native-scroll container, so scrolling
     /// body content can never paint over the title (build 14).
-    pub fn present_panel_header(&mut self, settings: bool, p: &Panel) {
-        let Some(l) = self.layers.as_ref() else { return };
+    pub fn panel_header_layer(&self, settings: bool, p: &Panel) -> Option<crate::glass::renderer::Layer> {
+        let l = self.layers.as_ref()?;
         let hh = p.body.y.max(2.0);
-        let Some(layer) = self.gfx.gpu.layer(p.rect.w as u32, hh as u32).ok() else { return };
+        let layer = self.gfx.gpu.layer(p.rect.w as u32, hh as u32).ok()?;
         let g = self.settings.glass;
         let strip = Rect::new(p.rect.x, p.rect.y, p.rect.w, hh);
         self.gfx.glass(&layer, &l.scene_back, strip, g.radius, &g, self.theme(), true, (self.width, self.height));
@@ -835,6 +835,11 @@ impl App {
                 self.draw_widget(w, settings);
             }
         });
+        Some(layer)
+    }
+
+    pub fn present_panel_header(&mut self, settings: bool, p: &Panel) {
+        let Some(layer) = self.panel_header_layer(settings, p) else { return };
         let slot = if settings { &mut self.settings_header_surface } else { &mut self.search_header_surface };
         if let Some(s) = slot {
             self.device_lost |= !self.gfx.present(s, &layer);
