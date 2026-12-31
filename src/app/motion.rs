@@ -23,13 +23,66 @@ pub enum Pane {
     Settings,
 }
 
-/// One compositor-run favorite-button animation, consumed by draw_fav.
+/// Favorite-button container show/hide, consumed by draw_fav.
 #[derive(Clone, Copy, PartialEq)]
 pub enum FavMotion {
     Show,
     Hide,
-    /// Star/pin bubble pulse; true = expanding (favorite/pin on).
-    Pulse(bool),
+}
+
+/// Running favorite star/pin transition, copied from GlassView-Player
+/// build-new 114 (src/app_native.rs start_star_anim / start_pin_anim).
+pub struct FavAnim {
+    pub start: std::time::Instant,
+    pub dur: f32,
+    /// Unfavorite glass bubble: redrawn per vsync (tick_glass_bubble).
+    pub bubble: bool,
+}
+
+// Player tuning.rs defaults, verbatim (anim_star_* / anim_bubble_* / key_*).
+pub const STAR_DELAY: f32 = 0.06;
+pub const STAR_RESPONSE: f32 = 0.42;
+pub const STAR_DAMPING: f32 = 0.48;
+pub const STAR_S: f32 = 0.65;
+pub const STAR_SECONDS: f32 = 1.25;
+pub const BUBBLE_S: f32 = 1.15;
+pub const BUBBLE_GROW: f32 = 1.18;
+pub const BUBBLE_START: f32 = 0.05;
+pub const BUBBLE_RESPONSE: f32 = 0.38;
+pub const BUBBLE_DAMPING: f32 = 0.55;
+pub const BUBBLE_PHASE: f32 = 0.55;
+pub const PIN_DUR: f32 = 0.65;
+pub const KEY_BUBBLE_OPACITY: &[(f32, f32)] = &[(0.0, 0.0), (0.08, 0.80), (0.95, 0.80), (1.15, 1.0)];
+pub const KEY_WOBBLE_SCALE: &[(f32, f32)] = &[(0.0, 1.0), (0.18, 1.06), (0.36, 0.97), (0.54, 1.05), (0.72, 0.92), (0.92, 0.70)];
+pub const KEY_WOBBLE_X: &[(f32, f32)] = &[(0.0, 0.0), (0.16, -2.0), (0.32, 2.0), (0.48, -1.5), (0.64, 1.0), (0.80, 0.0)];
+pub const KEY_YELLOW_FADE: &[(f32, f32)] = &[(0.0, 1.0), (0.45, 1.0), (0.92, 0.0)];
+pub const KEY_WHITE_FADE: &[(f32, f32)] = &[(0.0, 0.0), (0.70, 0.0), (0.78, 1.0)];
+pub const KEY_FAV_ON_FADE: &[(f32, f32)] = &[(0.0, 0.0), (0.06, 0.0), (0.12, 1.0)];
+pub const KEY_FAV_OFF_SCALE: &[(f32, f32)] = &[(0.0, 1.0), (0.10, 0.2)];
+pub const KEY_FAV_OFF_FADE: &[(f32, f32)] = &[(0.0, 1.0), (0.10, 0.0)];
+pub const KEY_RING_FADE: &[(f32, f32)] = &[(0.0, 0.0), (0.08, 0.0), (0.10, 1.0), (0.28, 0.8), (0.52, 0.0)];
+pub const KEY_PIN_ON_KX: &[(f32, f32)] = &[(0.0, 1.0), (0.12, 1.18), (0.24, 0.92), (0.34, 1.06), (0.46, 0.99), (0.58, 1.0)];
+pub const KEY_PIN_ON_KY: &[(f32, f32)] = &[(0.0, 1.0), (0.12, 0.76), (0.22, 1.24), (0.32, 0.93), (0.43, 1.04), (0.55, 1.0)];
+pub const KEY_PIN_ON_DY: &[(f32, f32)] = &[(0.0, 0.0), (0.12, 3.0), (0.22, -8.0), (0.32, 2.0), (0.43, -1.0), (0.55, 0.0)];
+pub const KEY_PIN_OFF_KX: &[(f32, f32)] = &[(0.0, 1.0), (0.14, 1.07), (0.30, 0.97), (0.46, 1.02), (0.60, 1.0)];
+pub const KEY_PIN_OFF_KY: &[(f32, f32)] = &[(0.0, 1.0), (0.14, 0.94), (0.30, 1.05), (0.46, 0.99), (0.60, 1.0)];
+pub const KEY_PIN_OFF_DX: &[(f32, f32)] = &[(0.0, 0.0), (0.10, -4.0), (0.22, 4.0), (0.34, -2.5), (0.46, 1.2), (0.58, 0.0)];
+pub const KEY_PIN_OFF_DY: &[(f32, f32)] = &[(0.0, 0.0), (0.16, -4.0), (0.34, 1.5), (0.50, 0.0)];
+
+/// Spring samples (time, value) from `from` to `to` after `delay`.
+/// Copied from player app_native.rs spring_keys().
+pub fn spring_keys(from: f32, to: f32, delay: f32, response: f32, damping: f32, dur: f32) -> Vec<(f32, f32)> {
+    const N: usize = 24;
+    let mut keys = Vec::with_capacity(N + 2);
+    if delay > 0.0 {
+        keys.push((0.0, from));
+    }
+    for i in 0..=N {
+        let t = dur * i as f32 / N as f32;
+        let e = if i == N { 1.0 } else { crate::glass::spring::step_response(t, response, damping) };
+        keys.push((delay + t, from + (to - from) * e));
+    }
+    keys
 }
 
 /// Favorites list morphing out of the sidebar-bottom entry (neck).
@@ -478,15 +531,14 @@ impl App {
         if want != self.fav_visible {
             self.fav_visible = want;
             self.fav_pending = Some(if want { FavMotion::Show } else { FavMotion::Hide });
-            self.fav_lock();
+            self.fav_lock((self.settings.anim.duration * 2.0).max(0.25));
             self.dirty_fav = true;
         }
         self.fav_schedule();
     }
 
-    fn fav_lock(&mut self) {
+    fn fav_lock(&mut self, dur: f32) {
         if self.settings.anim.enabled {
-            let dur = (self.settings.anim.duration * 2.0).max(0.25);
             self.fav_anim_until = Some(std::time::Instant::now() + std::time::Duration::from_secs_f32(dur));
         } else {
             self.fav_anim_until = None;
@@ -517,16 +569,29 @@ impl App {
     pub fn on_fav_timer(&mut self) {
         if !self.fav_locked() {
             self.fav_anim_until = None;
-            if self.fav_ring {
-                self.fav_ring = false;
-                self.dirty_fav = true;
+            if self.fav_anim.is_some() {
+                self.finish_fav_anim();
             }
         }
         self.fav_sync();
     }
 
+    /// Hand the glyph back to the button surface (player
+    /// finish_star_anim): hide the three layers BEFORE presenting the
+    /// button, same commit, so no frame double-stacks star + ring.
+    pub fn finish_fav_anim(&mut self) {
+        self.fav_anim = None;
+        for surf in self.fav_star_surfaces.iter().flatten() {
+            self.gfx.layer_reset(surf, 0.0, 0.0, 0.0);
+        }
+        self.dirty_fav = true;
+        self.redraw();
+    }
+
     pub fn fav_entry_target(&self) -> f32 {
-        if self.fav_open {
+        // Open or closing: entry stays fully formed so the morph's
+        // last frame lands pixel-aligned on the static entry.
+        if self.fav_open || self.fav_panel.is_some() {
             return 1.0;
         }
         let (x, y) = self.mouse;
@@ -538,13 +603,129 @@ impl App {
         }
     }
 
-    fn start_fav_pulse(&mut self, expanding: bool) {
+    /// Player start_star_anim: yellow/white/ring layers drawn once,
+    /// compositor keyframes do all motion. Favorite = yellow pop +
+    /// ring burst; unfavorite = glass bubble + wobble + white spring.
+    pub fn start_star_anim(&mut self, favorited: bool) {
         self.fav_visible = true;
-        self.fav_ring = true;
-        self.fav_pending = Some(FavMotion::Pulse(expanding));
-        self.fav_lock();
+        if !self.settings.anim.enabled {
+            self.dirty_fav = true;
+            self.fav_schedule();
+            return;
+        }
+        let btn = self.fav_rect();
+        let side = (btn.w * 2.0).round().max(2.0);
+        let c = side / 2.0;
+        // Draw the three layers once (player draw_star_layer).
+        for kind in 0..3 {
+            if let Some(layer) = self.fav_star_layer(kind, side) {
+                if let Some(surf) = &mut self.fav_star_surfaces[kind] {
+                    self.device_lost |= !self.gfx.present(surf, &layer);
+                }
+            }
+        }
+        let [on, off, ring] = &self.fav_star_surfaces;
+        if let (Some(on), Some(off), Some(ring)) = (on, off, ring) {
+            for surf in [on, off, ring] {
+                self.gfx.layer_reset(surf, 0.0, 0.0, 1.0);
+            }
+            if favorited {
+                self.gfx.keys_scale(on, c, c, &spring_keys(0.2, 1.0, STAR_DELAY, STAR_RESPONSE, STAR_DAMPING, STAR_S));
+                self.gfx.keys_opacity(on, KEY_FAV_ON_FADE);
+                self.gfx.keys_scale(off, c, c, KEY_FAV_OFF_SCALE);
+                self.gfx.keys_opacity(off, KEY_FAV_OFF_FADE);
+                self.gfx.keys_scale(ring, c, c, &spring_keys(0.3, 1.0, 0.08, 0.34, 1.0, 0.42));
+                self.gfx.keys_opacity(ring, KEY_RING_FADE);
+            } else {
+                // Bubble replaces the ring; radius recomputed per vsync
+                // in tick_glass_bubble, opacity keys run on DWM.
+                self.gfx.keys_opacity(ring, KEY_BUBBLE_OPACITY);
+                self.gfx.keys_scale(on, c, c, KEY_WOBBLE_SCALE);
+                self.gfx.keys_opacity(on, KEY_YELLOW_FADE);
+                let wobble: Vec<(f32, f32)> = KEY_WOBBLE_X.iter().map(|&(t, v)| (t, v * self.scale)).collect();
+                self.gfx.keys_offset_x(on, &wobble);
+                self.gfx.keys_scale(off, c, c, &spring_keys(0.35, 1.0, 0.70, 0.38, 0.52, 0.42));
+                self.gfx.keys_opacity(off, KEY_WHITE_FADE);
+            }
+        }
+        let dur = if favorited { STAR_SECONDS } else { BUBBLE_S };
+        self.fav_anim = Some(FavAnim { start: std::time::Instant::now(), dur, bubble: !favorited });
+        self.fav_lock(dur);
+        // Button surface drops its star (and circle, for the bubble).
         self.dirty_fav = true;
+        self.gfx.commit();
         self.fav_schedule();
+        self.sync_ticker();
+    }
+
+    /// Player start_pin_anim: pin = squash/stretch/slam, unpin =
+    /// side-to-side wiggle with a small lift. Star layer only.
+    pub fn start_pin_anim(&mut self, pinned: bool) {
+        self.fav_visible = true;
+        if !self.settings.anim.enabled {
+            self.dirty_fav = true;
+            self.fav_schedule();
+            return;
+        }
+        let btn = self.fav_rect();
+        let side = (btn.w * 2.0).round().max(2.0);
+        let c = side / 2.0;
+        let kind = if self.fav_is_current() { 0 } else { 1 };
+        for k in 0..3 {
+            if let Some(layer) = self.fav_star_layer(k, side) {
+                if let Some(surf) = &mut self.fav_star_surfaces[k] {
+                    self.device_lost |= !self.gfx.present(surf, &layer);
+                }
+            }
+            if let Some(surf) = &self.fav_star_surfaces[k] {
+                self.gfx.layer_reset(surf, 0.0, 0.0, if k == kind { 1.0 } else { 0.0 });
+            }
+        }
+        if let Some(star) = &self.fav_star_surfaces[kind] {
+            let (kx, ky, dx, dy) = if pinned {
+                (KEY_PIN_ON_KX, KEY_PIN_ON_KY, &[(0.0, 0.0), (0.58, 0.0)][..], KEY_PIN_ON_DY)
+            } else {
+                (KEY_PIN_OFF_KX, KEY_PIN_OFF_KY, KEY_PIN_OFF_DX, KEY_PIN_OFF_DY)
+            };
+            self.gfx.keys_scale_xy(star, c, c, kx, ky);
+            let dx: Vec<(f32, f32)> = dx.iter().map(|&(t, v)| (t, v * self.scale)).collect();
+            let dy: Vec<(f32, f32)> = dy.iter().map(|&(t, v)| (t, v * self.scale)).collect();
+            self.gfx.keys_offset_x(star, &dx);
+            self.gfx.keys_offset_y(star, &dy);
+        }
+        self.fav_anim = Some(FavAnim { start: std::time::Instant::now(), dur: PIN_DUR, bubble: false });
+        self.fav_lock(PIN_DUR);
+        self.dirty_fav = true;
+        self.gfx.commit();
+        self.fav_schedule();
+    }
+
+    /// One vsync of the unfavorite glass bubble (player
+    /// tick_glass_bubble): ease-out growth past the ring, then spring
+    /// shrink back to exactly ring size; refraction recomputed live.
+    pub fn tick_glass_bubble(&mut self) {
+        let Some(a) = &self.fav_anim else { return };
+        if !a.bubble {
+            return;
+        }
+        let btn = self.fav_rect();
+        let side = (btn.w * 2.0).round().max(2.0);
+        let radius = btn.w * (11.5 / 46.0);
+        let ring_r = ((btn.w - 2.0) / 2.0).max(1.0);
+        let elapsed = a.start.elapsed().as_secs_f32();
+        let r = if elapsed < BUBBLE_PHASE {
+            let t = (elapsed / BUBBLE_PHASE).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            radius * BUBBLE_START + (ring_r * BUBBLE_GROW - radius * BUBBLE_START) * ease
+        } else {
+            let e = crate::glass::spring::step_response(elapsed - BUBBLE_PHASE, BUBBLE_RESPONSE, BUBBLE_DAMPING);
+            ring_r * BUBBLE_GROW + (ring_r - ring_r * BUBBLE_GROW) * e
+        };
+        if let Some(layer) = self.fav_bubble_layer(side, r) {
+            if let Some(surf) = &mut self.fav_star_surfaces[2] {
+                self.device_lost |= !self.gfx.present(surf, &layer);
+            }
+        }
     }
 
     pub fn toggle_favorite(&mut self) {
@@ -554,7 +735,7 @@ impl App {
         let on = self.favorites.toggle(&self.current_path.clone());
         let _ = self.favorites.save(&self.paths.favorites_file());
         self.fav_last_active = std::time::Instant::now();
-        self.start_fav_pulse(on);
+        self.start_star_anim(on);
         self.redraw();
     }
 
@@ -564,7 +745,7 @@ impl App {
         }
         self.settings.fav_pinned = !self.settings.fav_pinned;
         self.fav_last_active = std::time::Instant::now();
-        self.start_fav_pulse(self.settings.fav_pinned);
+        self.start_pin_anim(self.settings.fav_pinned);
         self.schedule_save();
         self.redraw();
     }
@@ -573,7 +754,7 @@ impl App {
         if self.fav_locked() {
             return;
         }
-        let v = (self.settings.fav_size + notches * 4.0).clamp(36.0, 96.0);
+        let v = (self.settings.fav_size + notches * 4.0).clamp(36.0, 160.0);
         if v != self.settings.fav_size {
             self.settings.fav_size = v;
             self.fav_last_active = std::time::Instant::now();
@@ -630,12 +811,17 @@ impl App {
             }
         }
         let a = self.settings.anim;
-        match &mut self.fav_panel {
-            Some(p) if a.enabled && a.morph_menu && p.motion.opening() => {
+        if a.enabled && a.morph_menu && self.fav_panel.as_ref().is_some_and(|p| p.motion.opening()) {
+            // Repaint without the in-panel entry copy: during the
+            // shrink the morph icon alone becomes the entry, and the
+            // static entry only appears once the panel is dropped.
+            self.paint_fav_content();
+            if let Some(p) = &mut self.fav_panel {
                 p.motion.retarget(false);
-                self.sync_ticker();
             }
-            _ => self.drop_fav_panel(),
+            self.sync_ticker();
+        } else {
+            self.drop_fav_panel();
         }
         self.redraw();
     }
@@ -659,6 +845,7 @@ impl App {
             self.fav_entry = entry_t;
             self.redraw();
         }
+        self.tick_glass_bubble();
         let mut drop_panel = false;
         if let Some(p) = &mut self.fav_panel {
             if !p.motion.settled() {

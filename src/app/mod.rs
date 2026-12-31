@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 5;
+pub const BUILD: u32 = 6;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -230,6 +230,11 @@ pub struct App {
     pub menu_surface: Option<Surface>,
     pub toast_surface: Option<Surface>,
     pub fav_surface: Option<Surface>,
+    /// Parent visual of the favorite button + its three star layers;
+    /// show/hide animates this, star/pin animates the children.
+    pub fav_box: Option<windows::Win32::Graphics::DirectComposition::IDCompositionVisual2>,
+    /// Player-style transition layers: 0 yellow star, 1 white, 2 ring/bubble.
+    pub fav_star_surfaces: [Option<Surface>; 3],
     pub fav_panel_surface: Option<Surface>,
     pub dirty_fav: bool,
     pub dirty_chrome: bool,
@@ -309,7 +314,8 @@ pub struct App {
     pub fav_visible: bool,
     pub fav_anim_until: Option<Instant>,
     pub fav_pending: Option<motion::FavMotion>,
-    pub fav_ring: bool,
+    /// Running star/pin transition (player 114), if any.
+    pub fav_anim: Option<motion::FavAnim>,
     /// Scroll surfaces already forced hidden (ghost guard), per pane.
     pub panes_hidden: [bool; 4],
     pub fav_hover: bool,
@@ -319,7 +325,7 @@ pub struct App {
     pub fav_panel: Option<motion::FavPanel>,
     pub fav_scroll: f32,
     /// Reused overlay textures: search, settings, menu.
-    pub panel_cache: std::cell::RefCell<[Option<Layer>; 5]>,
+    pub panel_cache: std::cell::RefCell<[Option<Layer>; 6]>,
 }
 
 impl App {
@@ -366,6 +372,8 @@ impl App {
             menu_surface: None,
             toast_surface: None,
             fav_surface: None,
+            fav_box: None,
+            fav_star_surfaces: [None, None, None],
             fav_panel_surface: None,
             dirty_fav: true,
             dirty_chrome: true,
@@ -436,7 +444,7 @@ impl App {
             fav_visible: true,
             fav_anim_until: None,
             fav_pending: None,
-            fav_ring: false,
+            fav_anim: None,
             panes_hidden: [true; 4],
             fav_hover: false,
             fav_last_active: Instant::now(),
@@ -1153,6 +1161,7 @@ impl App {
             || self.autoscroll.is_some()
             || self.menu.as_ref().is_some_and(|m| !m.motion.settled())
             || self.fav_panel.as_ref().is_some_and(|p| !p.motion.settled())
+            || self.fav_anim.as_ref().is_some_and(|a| a.bubble)
             || (self.fav_entry_target() - self.fav_entry).abs() > 0.003
     }
 

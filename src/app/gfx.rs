@@ -401,33 +401,127 @@ impl Gfx {
         let _ = run();
     }
 
-    /// Favorite button show/hide/pulse: spring scale + opacity + rise,
-    /// all run by DWM from one picture. `rise` is the Y travel in px
-    /// (positive = starts lower and rises into place).
-    pub fn fav_animate(&self, s: &Surface, x: f32, y: f32, scale: (f32, f32), opacity: (f32, f32), rise: f32, a: &Anim) {
+    /// Piecewise cubic (Catmull-Rom) through (seconds, value) keys.
+    /// Copied from GlassView-Player build-new 114 glass.rs keyframes().
+    fn keyframes(&self, keys: &[(f32, f32)]) -> Result<IDCompositionAnimation> {
+        let dev = self.device2().ok_or_else(windows::core::Error::empty)?;
+        let anim = unsafe { dev.CreateAnimation()? };
+        let slope = |i: usize| -> f32 {
+            if i == 0 || i + 1 >= keys.len() { return 0.0; }
+            let (a, b, c) = (keys[i - 1], keys[i], keys[i + 1]);
+            if a.1 == b.1 || b.1 == c.1 { 0.0 } else { (c.1 - a.1) / (c.0 - a.0) }
+        };
+        for i in 0..keys.len().saturating_sub(1) {
+            let (t0, v0) = keys[i];
+            let (t1, v1) = keys[i + 1];
+            let h = t1 - t0;
+            if h <= 0.0 { continue; }
+            let delta = (v1 - v0) / h;
+            let (m0, m1) = if keys.len() == 2 { (delta, delta) } else { (slope(i), slope(i + 1)) };
+            let quad = (3.0 * delta - 2.0 * m0 - m1) / h;
+            let cubic = (m0 + m1 - 2.0 * delta) / (h * h);
+            unsafe { anim.AddCubic(t0 as f64, v0, m0, quad, cubic)?; }
+        }
+        let last = keys.last().copied().unwrap_or((0.0, 0.0));
+        unsafe { anim.End(last.0 as f64, last.1)?; }
+        Ok(anim)
+    }
+
+    /// Keyframed non-uniform scale about (cx, cy); caller commits once
+    /// with the matching opacity/offset keys (player animate_scale_xy).
+    pub fn keys_scale_xy(&self, s: &Surface, cx: f32, cy: f32, kx: &[(f32, f32)], ky: &[(f32, f32)]) {
         let Some(dev) = self.device2() else { return };
-        s.pos.set((x, y));
         let run = || -> Result<()> {
             unsafe {
-                s.visual.SetOffsetX2(x)?;
+                let t = dev.CreateScaleTransform()?;
+                t.SetCenterX2(cx)?;
+                t.SetCenterY2(cy)?;
+                t.SetScaleX(&self.keyframes(kx)?)?;
+                t.SetScaleY(&self.keyframes(ky)?)?;
+                s.visual.SetTransform(&t)
+            }
+        };
+        let _ = run();
+    }
+
+    pub fn keys_scale(&self, s: &Surface, cx: f32, cy: f32, keys: &[(f32, f32)]) {
+        self.keys_scale_xy(s, cx, cy, keys, keys);
+    }
+
+    pub fn keys_opacity(&self, s: &Surface, keys: &[(f32, f32)]) {
+        let run = || -> Result<()> {
+            unsafe { s.visual.cast::<IDCompositionVisual3>()?.SetOpacity(&self.keyframes(keys)?) }
+        };
+        let _ = run();
+    }
+
+    pub fn keys_offset_x(&self, s: &Surface, keys: &[(f32, f32)]) {
+        let run = || -> Result<()> { unsafe { s.visual.SetOffsetX(&self.keyframes(keys)?) } };
+        let _ = run();
+    }
+
+    pub fn keys_offset_y(&self, s: &Surface, keys: &[(f32, f32)]) {
+        let run = || -> Result<()> { unsafe { s.visual.SetOffsetY(&self.keyframes(keys)?) } };
+        let _ = run();
+    }
+
+    /// Static offset/opacity/transform reset for one star layer.
+    pub fn layer_reset(&self, s: &Surface, x: f32, y: f32, opacity: f32) {
+        s.pos.set((x, y));
+        unsafe {
+            let _ = s.visual.SetOffsetX2(x);
+            let _ = s.visual.SetOffsetY2(y);
+            let _ = s.visual.SetTransform(None::<&IDCompositionTransform>);
+            if let Ok(v3) = s.visual.cast::<IDCompositionVisual3>() {
+                let _ = v3.SetOpacity2(opacity);
+            }
+        }
+    }
+
+    /// Favorite button container show/hide: spring scale + opacity +
+    /// rise on the parent visual, children keep their own animations.
+    pub fn fav_box_animate(&self, v: &IDCompositionVisual2, x: f32, y: f32, side: f32, show: bool, rise: f32, a: &Anim) {
+        let Some(dev) = self.device2() else { return };
+        let run = || -> Result<()> {
+            unsafe {
+                v.SetOffsetX2(x)?;
                 if !a.enabled {
-                    s.visual.SetOffsetY2(y)?;
-                    s.visual.SetTransform(None::<&IDCompositionTransform>)?;
-                    s.visual.cast::<IDCompositionVisual3>()?.SetOpacity2(opacity.1)?;
+                    v.SetOffsetY2(y)?;
+                    v.SetTransform(None::<&IDCompositionTransform>)?;
+                    v.cast::<IDCompositionVisual3>()?.SetOpacity2(if show { 1.0 } else { 0.0 })?;
                     return dev.Commit();
                 }
-                s.visual.SetOffsetY(&self.spring(y + rise, y, a.duration, a.damping)?)?;
+                let (s0, s1, o0, o1, y0) = if show {
+                    (0.55, 1.0, 0.0, 1.0, y + rise)
+                } else {
+                    (1.0, 0.55, 1.0, 0.0, y)
+                };
+                let y1 = if show { y } else { y + rise };
+                v.SetOffsetY(&self.spring(y0, y1, a.duration, a.damping)?)?;
                 let t = dev.CreateScaleTransform()?;
-                t.SetCenterX2(s.w as f32 / 2.0)?;
-                t.SetCenterY2(s.h as f32 / 2.0)?;
-                t.SetScaleX(&self.spring(scale.0, scale.1, a.duration, a.damping)?)?;
-                t.SetScaleY(&self.spring(scale.0, scale.1, a.duration, a.damping)?)?;
-                s.visual.SetTransform(&t)?;
-                s.visual.cast::<IDCompositionVisual3>()?.SetOpacity(&self.spring(opacity.0, opacity.1, a.duration, 1.0)?)?;
+                t.SetCenterX2(side / 2.0)?;
+                t.SetCenterY2(side / 2.0)?;
+                t.SetScaleX(&self.spring(s0, s1, a.duration, a.damping)?)?;
+                t.SetScaleY(&self.spring(s0, s1, a.duration, a.damping)?)?;
+                v.SetTransform(&t)?;
+                v.cast::<IDCompositionVisual3>()?.SetOpacity(&self.spring(o0, o1, a.duration, 1.0)?)?;
                 dev.Commit()
             }
         };
         let _ = run();
+    }
+
+    /// Static container placement; clears any show/hide animation.
+    pub fn fav_box_place(&self, v: &IDCompositionVisual2, x: f32, y: f32, opacity: f32) {
+        unsafe {
+            let _ = v.SetOffsetX2(x);
+            let _ = v.SetOffsetY2(y);
+            let _ = v.SetTransform(None::<&IDCompositionTransform>);
+            if let Ok(v3) = v.cast::<IDCompositionVisual3>() {
+                let _ = v3.SetOpacity2(opacity);
+            }
+        }
+        self.commit();
     }
 
     /// Static position and opacity without committing (for atomic swaps).

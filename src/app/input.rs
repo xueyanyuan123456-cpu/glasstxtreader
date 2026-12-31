@@ -48,6 +48,9 @@ impl App {
         for s in [&mut self.main_surface, &mut self.search_surface, &mut self.settings_surface, &mut self.menu_surface, &mut self.toast_surface, &mut self.fav_surface, &mut self.fav_panel_surface] {
             *s = None;
         }
+        self.fav_box = None;
+        self.fav_star_surfaces = [None, None, None];
+        self.fav_anim = None;
         self.press = None;
         self.press_surface = None;
         self.nav = None;
@@ -80,7 +83,16 @@ impl App {
             self.panes.list = [self.gfx.surface_in(b), self.gfx.surface_in(b)];
         }
         self.press_surface = self.gfx.surface(2, 2);
-        self.fav_surface = self.gfx.surface(2, 2);
+        // Favorite button container: glass, then yellow/white/ring
+        // transition layers above it (player stacking).
+        self.fav_box = self.gfx.container();
+        if let Some(b) = &self.fav_box {
+            self.fav_surface = self.gfx.surface_in(b);
+            self.fav_star_surfaces = [self.gfx.surface_in(b), self.gfx.surface_in(b), self.gfx.surface_in(b)];
+            for surf in self.fav_star_surfaces.iter().flatten() {
+                self.gfx.layer_reset(surf, 0.0, 0.0, 0.0);
+            }
+        }
         self.fav_panel_surface = self.gfx.surface(2, 2);
         self.search_surface = self.gfx.surface(2, 2);
         self.panes.search_box = self.gfx.container();
@@ -455,6 +467,12 @@ impl App {
             Id::ListScrollbar => self.drag = Drag::ListScrollbar,
             Id::Slider(i) => self.drag = Drag::Slider(i),
             Id::Card => {
+                // Left-click on the reading blank closes search,
+                // keeping terms and hits (same as collapse).
+                if self.search_open {
+                    self.collapse_search();
+                    return None;
+                }
                 if self.focus.take().is_some() {
                     self.composing.clear();
                     self.dirty_search = true;
