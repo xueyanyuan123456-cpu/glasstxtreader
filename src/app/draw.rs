@@ -72,8 +72,12 @@ impl App {
         let overlays = self.dirty_search || self.dirty_settings || self.dirty_fav_entry || self.dirty_fav_panel || self.dirty_menu;
         if !self.dirty_main && !overlays && !self.dirty_chrome && !self.dirty_fav {
             self.sync_hover_glass();
+            self.sync_ime();
             return;
         }
+        // Build 24: the hover block carries a copy of the widget under
+        // it (text field included), so repaint it with the content.
+        let content_changed = self.dirty_main || self.dirty_chrome || self.dirty_search || self.dirty_menu;
         let stale = self.layers.as_ref().is_none_or(|l| l.scene.w != self.width as u32 || l.scene.h != self.height as u32 || l.performance != self.settings.performance_mode);
         if stale {
             self.layers = self.make_layers().ok();
@@ -131,7 +135,11 @@ impl App {
             self.draw_fav();
         }
         self.sync_hover_glass();
+        if content_changed && self.hover_cur.is_some() && self.hover_to.is_some() {
+            self.draw_hover_glass();
+        }
         self.sync_sel();
+        self.sync_ime();
     }
 
     /// Glass hover block target (window px, radius), or None.
@@ -783,9 +791,23 @@ impl App {
             let txt: String = f.chars[a.min(f.chars.len())..b.min(f.chars.len())].iter().collect();
             gfx.text_width(&txt, Style::Ui)
         };
-        let caret = f.caret.min(f.chars.len());
+        // Build 24: while composing, the selection is what the result
+        // will replace, so it is not shown next to the pinyin.
+        let (sel_lo, sel_hi) = f.selection();
+        let (caret, tail) = if composing.is_empty() {
+            let c = f.caret.min(f.chars.len());
+            (c, c)
+        } else {
+            (sel_lo, sel_hi)
+        };
         let caret_x = width_of(0, caret);
         let comp_w = gfx.text_width(composing, Style::Ui);
+        let comp_caret_w = if composing.is_empty() {
+            0.0
+        } else {
+            let units: Vec<u16> = composing.encode_utf16().take(self.composing_cursor).collect();
+            gfx.text_width(&String::from_utf16_lossy(&units), Style::Ui)
+        };
         // Horizontal scroll follows caret + composition; Home
         // (caret 0) scrolls back to the start.
         let mut off = f.scroll.get();
@@ -799,7 +821,7 @@ impl App {
         f.scroll.set(off);
         gfx.clip(inner);
         let (lo, hi) = if f.all && focused { (0, f.chars.len()) } else { f.selection() };
-        if focused && lo != hi {
+        if focused && lo != hi && composing.is_empty() {
             // Selection width is the selected text only; the
             // composition string is not part of it.
             let x0 = inner.x - off + width_of(0, lo);
@@ -808,15 +830,15 @@ impl App {
         }
         let ink = rgb(t.ink, if self.search_enabled[i] { 1.0 } else { 0.45 });
         let before: String = f.chars[..caret].iter().collect();
-        let after: String = f.chars[caret..].iter().collect();
+        let after: String = f.chars[tail..].iter().collect();
         let shown = format!("{before}{composing}{after}");
         gfx.text(&shown, Rect::new(inner.x - off, inner.y, inner.w + off + self.s(2000.0), inner.h), Style::Ui, ink);
         if focused {
             if !composing.is_empty() {
                 gfx.fill(Rect::new(inner.x - off + caret_x, r.y + r.h - self.s(9.0), comp_w, self.s(1.0)), 0.0, rgb(t.accent, 1.0));
             }
-            if lo == hi && f.caret_visible() {
-                gfx.fill(Rect::new(inner.x - off + caret_x + comp_w, r.y + self.s(9.0), self.s(1.5), r.h - self.s(18.0)), 0.0, rgb(t.accent, 1.0));
+            if (lo == hi || !composing.is_empty()) && f.caret_visible() {
+                gfx.fill(Rect::new(inner.x - off + caret_x + comp_caret_w, r.y + self.s(9.0), self.s(1.5), r.h - self.s(18.0)), 0.0, rgb(t.accent, 1.0));
             }
         }
         gfx.unclip();

@@ -1002,14 +1002,41 @@ impl App {
         }
     }
 
+    /// Build 24: with a Chinese IME on, Space and letters typed over
+    /// the reading page were swallowed into a composition nobody
+    /// could see. Keep the input context only while a field is focused.
+    pub(crate) fn sync_ime(&mut self) {
+        let want = self.search_open && self.focus.is_some_and(|i| self.search_enabled[i]);
+        if want == self.ime_on {
+            return;
+        }
+        self.ime_on = want;
+        unsafe {
+            if want {
+                let _ = ImmAssociateContextEx(self.hwnd, HIMC::default(), IACE_DEFAULT);
+                self.place_ime();
+            } else {
+                let himc = ImmGetContext(self.hwnd);
+                if !himc.is_invalid() {
+                    let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                    let _ = ImmReleaseContext(self.hwnd, himc);
+                }
+                let _ = ImmAssociateContext(self.hwnd, HIMC::default());
+                self.composing.clear();
+            }
+        }
+    }
+
     /// Put the IME candidate window at the caret.
     fn place_ime(&self) {
         let Some(i) = self.focus.filter(|_| self.search_open) else { return };
         let p = self.search_panel();
         let Some(w) = p.widgets.iter().find(|w| w.id == Id::Field(i)) else { return };
         let f = &self.fields[i];
-        let before: String = f.chars[..f.caret].iter().collect();
-        let x = (self.gfx.text_width(&before, gfx::Style::Ui) + self.s(8.0)).min(w.r.w - self.s(8.0));
+        let at = if self.composing.is_empty() { f.caret.min(f.chars.len()) } else { f.selection().0 };
+        let before: String = f.chars[..at].iter().collect();
+        let x = (self.gfx.text_width(&before, gfx::Style::Ui) - f.scroll.get() + self.s(8.0))
+            .clamp(self.s(8.0), (w.r.w - self.s(8.0)).max(self.s(8.0)));
         let pt = POINT { x: (p.rect.x + w.r.x + x) as i32, y: (p.rect.y + w.r.y + w.r.h) as i32 };
         unsafe {
             let himc = ImmGetContext(self.hwnd);
@@ -1432,8 +1459,10 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             };
             let result = if lp.0 as u32 & GCS_RESULTSTR.0 != 0 { read(GCS_RESULTSTR) } else { String::new() };
             let comp = if lp.0 as u32 & GCS_COMPSTR.0 != 0 { read(GCS_COMPSTR) } else { String::new() };
+            let cursor = ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0).max(0) as usize & 0xffff;
             let _ = ImmReleaseContext(hwnd, himc);
             with(|a| {
+                a.composing_cursor = cursor;
                 if !result.is_empty() {
                     if let Some(i) = a.focus.filter(|&i| a.search_open && a.search_enabled[i]) {
                         a.fields[i].sync_from_all();
@@ -1453,6 +1482,10 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 a.dirty_search = true;
             });
             return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        // Shutdown / sign-out never sends WM_CLOSE.
+        WM_ENDSESSION if wp.0 != 0 => {
+            with(|a| a.save_all());
         }
         WM_CLOSE => {
             with(|a| a.save_all());
@@ -1503,7 +1536,7 @@ unsafe fn create_window(settings: &Settings) -> Result<HWND> {
             y = r.y.clamp(wa.top, (wa.bottom - h).max(wa.top));
         }
     }
-    let title = widez("glasstxtreader build 4");
+    let title = widez(&format!("glasstxtreader build {}", super::BUILD));
     CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP,
         PCWSTR(class.as_ptr()),

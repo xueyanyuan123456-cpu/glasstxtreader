@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 23;
+pub const BUILD: u32 = 25;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -331,6 +331,10 @@ pub struct App {
     pub autoscroll: Option<Autoscroll>,
     pub focus: Option<usize>,
     pub composing: String,
+    /// IME cursor inside `composing`, in UTF-16 units.
+    pub composing_cursor: usize,
+    /// Whether the window currently has an input context.
+    ime_on: bool,
     pub surrogate: u16,
     pub sidebar_visible: bool,
     pub narrow_sidebar: bool,
@@ -495,6 +499,8 @@ impl App {
             autoscroll: None,
             focus: None,
             composing: String::new(),
+            composing_cursor: 0,
+            ime_on: true,
             surrogate: 0,
             sidebar_visible: true,
             narrow_sidebar: false,
@@ -1010,6 +1016,9 @@ impl App {
         self.highlights.clear();
         if !self.terms.is_empty() {
             for (i, line) in self.doc.lines.iter().enumerate() {
+                if !crate::textlogic::line_matches(line, &self.terms) {
+                    continue;
+                }
                 let r = crate::textlogic::find_ranges(line, &self.terms);
                 if !r.is_empty() {
                     self.highlights.insert(i, r);

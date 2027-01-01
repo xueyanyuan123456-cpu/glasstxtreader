@@ -420,12 +420,32 @@ pub fn find_ranges(line: &str, terms: &[String]) -> Vec<(usize, usize)> {
 }
 
 pub fn line_matches(line: &str, terms: &[String]) -> bool {
-    !find_ranges(line, terms).is_empty()
+    // Allocation-free: UTF-8 is self-synchronising, so a byte window
+    // with ASCII case folding matches exactly what find_ranges does.
+    terms.iter().filter(|t| !t.is_empty()).any(|t| {
+        if t.bytes().any(|b| b.is_ascii_alphabetic()) {
+            line.as_bytes().windows(t.len()).any(|w| w.eq_ignore_ascii_case(t.as_bytes()))
+        } else {
+            line.contains(t.as_str())
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_matches_agrees_with_ranges() {
+        let lines = ["", "灯火 Hello", "ABC中文abc", "é É", "第1章"];
+        let terms = ["灯", "hello", "HELLO", "c中", "É", "é", "1章", "无", "abcd"];
+        for l in lines {
+            for t in terms {
+                let t = vec![t.to_string()];
+                assert_eq!(line_matches(l, &t), !find_ranges(l, &t).is_empty(), "{l} {t:?}");
+            }
+        }
+    }
 
     #[test]
     fn natural_chinese_chapters() {

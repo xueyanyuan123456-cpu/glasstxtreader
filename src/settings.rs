@@ -210,10 +210,15 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(paths: &PortablePaths) -> Self {
-        let mut s: Settings = std::fs::read_to_string(paths.settings_file())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let mut s: Settings = match std::fs::read_to_string(paths.settings_file()) {
+            Ok(t) => serde_json::from_str(t.trim_start_matches('\u{feff}')).unwrap_or_else(|_| {
+                // Keep the unreadable file: the next save would
+                // otherwise wipe every remembered reading position.
+                let _ = std::fs::copy(paths.settings_file(), paths.data.join("settings.json.bad"));
+                Settings::default()
+            }),
+            Err(_) => Settings::default(),
+        };
         s.font_size = s.font_size.clamp(10.0, 96.0);
         s.line_spacing = s.line_spacing.clamp(1.0, 3.0);
         s.side_w = s.side_w.clamp(190.0, 900.0);
@@ -252,7 +257,7 @@ impl Settings {
             }
         }
         if let Ok(text) = serde_json::to_string_pretty(&out) {
-            let tmp = paths.data.join("settings.json.tmp");
+            let tmp = paths.data.join(format!("settings.json.tmp{}", std::process::id()));
             if std::fs::write(&tmp, text).is_ok() {
                 let _ = std::fs::rename(&tmp, paths.settings_file());
             }
