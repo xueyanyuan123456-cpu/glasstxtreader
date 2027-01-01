@@ -763,31 +763,61 @@ impl App {
         let gfx = &self.gfx;
         let t = self.theme();
         let f = &self.fields[i];
-        let focused = self.focus == Some(i);
+        let focused = self.focus == Some(i) && self.search_enabled[i];
         let radius = self.s(10.0);
         gfx.fill(r, radius, rgb(t.card, if self.search_enabled[i] { 0.96 } else { 0.5 }));
         gfx.stroke(r, radius, if focused { rgb(t.accent, 1.0) } else { rgb(t.ink, 0.18) });
         let inner = Rect::new(r.x + self.s(8.0), r.y, r.w - self.s(16.0), r.h);
-        let before: String = f.chars[..f.caret].iter().collect::<String>() + if focused { &self.composing } else { "" };
-        let after: String = f.chars[f.caret..].iter().collect();
-        if before.is_empty() && after.is_empty() && !focused {
+        let composing = if focused { self.composing.as_str() } else { "" };
+        if f.chars.is_empty() && composing.is_empty() {
+            // Placeholder stays while focused (build 23), caret
+            // blinks over it.
             gfx.text(&format!("关键词 {}", i + 1), inner, Style::Ui, rgb(t.ink, 0.4));
+            if focused && f.caret_visible() {
+                gfx.fill(Rect::new(inner.x, r.y + self.s(9.0), self.s(1.5), r.h - self.s(18.0)), 0.0, rgb(t.accent, 1.0));
+            }
+            f.scroll.set(0.0);
             return;
         }
-        let caret = gfx.text_width(&before, Style::Ui);
-        let off = (caret - inner.w + self.s(4.0)).max(0.0);
+        let width_of = |a: usize, b: usize| -> f32 {
+            let txt: String = f.chars[a.min(f.chars.len())..b.min(f.chars.len())].iter().collect();
+            gfx.text_width(&txt, Style::Ui)
+        };
+        let caret = f.caret.min(f.chars.len());
+        let caret_x = width_of(0, caret);
+        let comp_w = gfx.text_width(composing, Style::Ui);
+        // Horizontal scroll follows caret + composition; Home
+        // (caret 0) scrolls back to the start.
+        let mut off = f.scroll.get();
+        if caret_x + comp_w - off > inner.w - self.s(4.0) {
+            off = caret_x + comp_w - inner.w + self.s(4.0);
+        }
+        if caret_x - off < 0.0 {
+            off = caret_x;
+        }
+        off = off.max(0.0);
+        f.scroll.set(off);
         gfx.clip(inner);
-        if f.all && focused {
-            gfx.fill(Rect::new(inner.x - off, r.y + self.s(8.0), caret, r.h - self.s(16.0)), 2.0, rgb(t.accent, 0.3));
+        let (lo, hi) = if f.all && focused { (0, f.chars.len()) } else { f.selection() };
+        if focused && lo != hi {
+            // Selection width is the selected text only; the
+            // composition string is not part of it.
+            let x0 = inner.x - off + width_of(0, lo);
+            let w = width_of(lo, hi);
+            gfx.fill(Rect::new(x0, r.y + self.s(8.0), w, r.h - self.s(16.0)), 2.0, rgb(t.accent, 0.3));
         }
         let ink = rgb(t.ink, if self.search_enabled[i] { 1.0 } else { 0.45 });
-        gfx.text(&(before.clone() + &after), Rect::new(inner.x - off, inner.y, inner.w + off + self.s(2000.0), inner.h), Style::Ui, ink);
+        let before: String = f.chars[..caret].iter().collect();
+        let after: String = f.chars[caret..].iter().collect();
+        let shown = format!("{before}{composing}{after}");
+        gfx.text(&shown, Rect::new(inner.x - off, inner.y, inner.w + off + self.s(2000.0), inner.h), Style::Ui, ink);
         if focused {
-            if !self.composing.is_empty() {
-                let w = gfx.text_width(&self.composing, Style::Ui);
-                gfx.fill(Rect::new(inner.x - off + caret - w, r.y + r.h - self.s(9.0), w, self.s(1.0)), 0.0, rgb(t.accent, 1.0));
+            if !composing.is_empty() {
+                gfx.fill(Rect::new(inner.x - off + caret_x, r.y + r.h - self.s(9.0), comp_w, self.s(1.0)), 0.0, rgb(t.accent, 1.0));
             }
-            gfx.fill(Rect::new(inner.x - off + caret, r.y + self.s(9.0), self.s(1.5), r.h - self.s(18.0)), 0.0, rgb(t.accent, 1.0));
+            if lo == hi && f.caret_visible() {
+                gfx.fill(Rect::new(inner.x - off + caret_x + comp_w, r.y + self.s(9.0), self.s(1.5), r.h - self.s(18.0)), 0.0, rgb(t.accent, 1.0));
+            }
         }
         gfx.unclip();
     }

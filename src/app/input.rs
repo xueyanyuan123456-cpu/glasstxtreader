@@ -20,6 +20,7 @@ use windows::Win32::UI::Shell::*;
 
 const CF_UNICODE: u32 = 13;
 const WM_MOUSELEAVE_: u32 = 0x02A3;
+const TIMER_CARET: usize = 9;
 
 thread_local!(pub static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
@@ -379,14 +380,23 @@ impl App {
                 self.schedule_save();
             }
             Id::Field(i) => {
-                self.focus = Some(i);
-                self.composing.clear();
-                let end = self.fields[i].chars.len();
-                self.fields[i].move_to(end);
-                self.dirty_search = true;
+                // Build 23: a shielded (disabled) field does not
+                // take focus at all.
+                if self.search_enabled[i] {
+                    self.focus = Some(i);
+                    self.composing.clear();
+                    self.fields[i].sync_from_all();
+                    self.fields[i].reset_blink();
+                    self.arm_caret_timer();
+                    self.dirty_search = true;
+                }
             }
             Id::FieldToggle(i) => {
                 self.search_enabled[i] = !self.search_enabled[i];
+                if !self.search_enabled[i] && self.focus == Some(i) {
+                    self.focus = None;
+                    self.composing.clear();
+                }
                 self.run_search();
                 self.schedule_save();
             }
@@ -527,6 +537,12 @@ impl App {
             self.close_settings();
             return None;
         }
+        if let Id::Field(i) = id {
+            if self.search_enabled[i] {
+                self.field_mouse_down(i, x, y);
+            }
+            return None;
+        }
         // Plain buttons act on release, after the press animation.
         let button = self.main_layout().widgets.iter().any(|w| w.id == id && w.r.contains(x, y))
             && !(self.settings_open && self.settings_panel().rect.contains(x, y))
@@ -572,6 +588,9 @@ impl App {
     }
 
     pub(crate) fn mouse_up(&mut self) -> Option<Action> {
+        for f in self.fields.iter_mut() {
+            f.selecting = false;
+        }
         if let Drag::FavButton(_, _, moved) = self.drag {
             self.drag = Drag::None;
             self.fav_hover = self.fav_rect().contains(self.mouse.0, self.mouse.1);
@@ -674,6 +693,13 @@ impl App {
 
     fn mouse_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
+        if let Some(i) = self.focus.filter(|&i| self.fields[i].selecting) {
+            let pos = self.field_pos_at(i, x);
+            self.fields[i].move_to(pos, true);
+            self.dirty_search = true;
+            self.redraw();
+            return;
+        }
         if self.drag != Drag::None {
             self.drag_to(x, y);
             return;
@@ -808,35 +834,68 @@ impl App {
             self.step_file(if shift { -1 } else { 1 });
             return;
         }
-        if let Some(i) = self.focus.filter(|_| self.search_open) {
+        if let Some(i) = self.focus.filter(|&i| self.search_open && self.search_enabled[i]) {
             let n = self.settings.search_fields;
             let mut edited = false;
-            let f = &mut self.fields[i];
+            self.fields[i].sync_from_all();
             match v {
-                VK_LEFT => f.move_to(f.caret.saturating_sub(1)),
-                VK_RIGHT => f.move_to(f.caret + 1),
-                VK_HOME => f.move_to(0),
-                VK_END => f.move_to(usize::MAX),
+                VK_LEFT => self.fields[i].move_left(shift, ctrl),
+                VK_RIGHT => self.fields[i].move_right(shift, ctrl),
+                VK_HOME => self.fields[i].move_to(0, shift),
+                VK_END => self.fields[i].move_to(usize::MAX, shift),
+                VK_DELETE if ctrl => {
+                    self.fields[i].delete_word_fwd();
+                    edited = true;
+                }
                 VK_DELETE => {
-                    f.delete();
+                    self.fields[i].delete();
                     edited = true;
                 }
-                VK_TAB => self.focus = Some((i + if shift { n - 1 } else { 1 }) % n),
-                VK_A if ctrl => f.all = true,
-                VK_C if ctrl => set_clipboard(self.hwnd, &f.text()),
-                VK_X if ctrl && f.all => {
-                    set_clipboard(self.hwnd, &f.text());
-                    f.delete();
+                VK_BACK if ctrl => {
+                    self.fields[i].delete_word_back();
                     edited = true;
                 }
-                VK_V if ctrl => {
-                    if let Some(s) = get_clipboard(self.hwnd) {
-                        f.insert(s.lines().next().unwrap_or(""));
+                VK_TAB => {
+                    // Skip shielded fields.
+                    let step = if shift { n - 1 } else { 1 };
+                    let mut next = i;
+                    for _ in 0..n {
+                        next = (next + step) % n;
+                        if self.search_enabled[next] {
+                            break;
+                        }
+                    }
+                    self.focus = Some(next);
+                    self.composing.clear();
+                    self.fields[next].reset_blink();
+                }
+                VK_A if ctrl => self.fields[i].select_all(),
+                VK_C if ctrl => {
+                    let t = self.fields[i].selected_text();
+                    if !t.is_empty() {
+                        set_clipboard(self.hwnd, &t);
+                    }
+                }
+                VK_X if ctrl => {
+                    let t = self.fields[i].selected_text();
+                    if !t.is_empty() {
+                        set_clipboard(self.hwnd, &t);
+                        self.fields[i].delete();
                         edited = true;
                     }
                 }
+                VK_V if ctrl => {
+                    if let Some(t) = get_clipboard(self.hwnd) {
+                        self.fields[i].insert(&t);
+                        edited = true;
+                    }
+                }
+                VK_Z if ctrl && shift => edited = self.fields[i].redo(),
+                VK_Z if ctrl => edited = self.fields[i].undo(),
+                VK_Y if ctrl => edited = self.fields[i].redo(),
                 _ => {}
             }
+            self.arm_caret_timer();
             self.dirty_search = true;
             if edited {
                 self.edited();
@@ -864,7 +923,8 @@ impl App {
     }
 
     fn char_input(&mut self, unit: u16) {
-        let Some(i) = self.focus.filter(|_| self.search_open) else { return };
+        let Some(i) = self.focus.filter(|&i| self.search_open && self.search_enabled[i]) else { return };
+        self.fields[i].sync_from_all();
         if (0xD800..0xDC00).contains(&unit) {
             self.surrogate = unit;
             return;
@@ -872,10 +932,74 @@ impl App {
         let units = if (0xDC00..0xE000).contains(&unit) { vec![std::mem::take(&mut self.surrogate), unit] } else { vec![unit] };
         match unit {
             8 => self.fields[i].backspace(),
-            0..=31 => return,
+            0..=31 | 127 => return,
             _ => self.fields[i].insert(&String::from_utf16_lossy(&units)),
         }
         self.edited();
+    }
+
+    fn arm_caret_timer(&mut self) {
+        if self.focus.is_some() && self.search_open {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
+            }
+        }
+    }
+
+    /// Char index nearest to window x inside field i, by glyph
+    /// widths, honouring the horizontal scroll draw_field set.
+    fn field_pos_at(&self, i: usize, x: f32) -> usize {
+        let p = self.search_panel();
+        let Some(w) = p.widgets.iter().find(|w| w.id == Id::Field(i)) else {
+            return self.fields[i].caret;
+        };
+        let f = &self.fields[i];
+        let local = x - (p.rect.x + w.r.x + self.s(8.0)) + f.scroll.get();
+        if local <= 0.0 {
+            return 0;
+        }
+        let mut acc = 0.0f32;
+        for (idx, c) in f.chars.iter().enumerate() {
+            let cw = self.gfx.text_width(&c.to_string(), gfx::Style::Ui);
+            if local < acc + cw / 2.0 {
+                return idx;
+            }
+            acc += cw;
+        }
+        f.chars.len()
+    }
+
+    fn field_mouse_down(&mut self, i: usize, x: f32, _y: f32) {
+        self.focus = Some(i);
+        self.composing.clear();
+        self.fields[i].sync_from_all();
+        let pos = self.field_pos_at(i, x);
+        let now = Instant::now();
+        let near = self.s(6.0);
+        let f = &mut self.fields[i];
+        let again = f.last_click.is_some_and(|(t, lx)| {
+            now.duration_since(t).as_millis() < 400 && (x - lx).abs() < near
+        });
+        f.click_count = if again { f.click_count % 3 + 1 } else { 1 };
+        f.last_click = Some((now, x));
+        match f.click_count {
+            2 => {
+                let (lo, hi) = f.word_range_at(pos);
+                f.anchor = lo;
+                f.caret = hi;
+            }
+            3 => f.select_all(),
+            _ => {
+                f.move_to(pos, false);
+                f.selecting = true;
+            }
+        }
+        f.reset_blink();
+        self.arm_caret_timer();
+        self.dirty_search = true;
+        unsafe {
+            SetCapture(self.hwnd);
+        }
     }
 
     /// Put the IME candidate window at the caret.
@@ -929,6 +1053,13 @@ impl App {
             motion::TIMER_NAV => self.end_nav(),
             motion::TIMER_SCROLL => self.end_scroll(),
             motion::TIMER_FAV => self.on_fav_timer(),
+            TIMER_CARET => {
+                if self.focus.is_some() && self.search_open {
+                    self.dirty_search = true;
+                } else {
+                    kill(self.hwnd);
+                }
+            }
             TIMER_TOAST => {
                 kill(self.hwnd);
                 self.toast = None;
@@ -1285,18 +1416,36 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             return LRESULT(0);
         }
         WM_IME_COMPOSITION => {
+            // Build 23: take over composition entirely. The old
+            // path read GCS_COMPSTR then handed the message to
+            // DefWindowProc with GCS_COMPSTR stripped; on the
+            // user's machine the composition string never showed
+            // while typing. Now: result string is inserted by us,
+            // composition string is drawn by draw_field, and the
+            // message never reaches DefWindowProc (which would
+            // also emit WM_CHAR and double-insert).
             let himc = ImmGetContext(hwnd);
-            let mut buf = [0u16; 128];
-            let n = ImmGetCompositionStringW(himc, GCS_COMPSTR, Some(buf.as_mut_ptr() as *mut _), 256);
+            let read = |what| -> String {
+                let mut buf = [0u16; 256];
+                let n = ImmGetCompositionStringW(himc, what, Some(buf.as_mut_ptr() as *mut _), 512);
+                String::from_utf16_lossy(&buf[..(n.max(0) as usize / 2).min(256)])
+            };
+            let result = if lp.0 as u32 & GCS_RESULTSTR.0 != 0 { read(GCS_RESULTSTR) } else { String::new() };
+            let comp = if lp.0 as u32 & GCS_COMPSTR.0 != 0 { read(GCS_COMPSTR) } else { String::new() };
             let _ = ImmReleaseContext(hwnd, himc);
-            let s = String::from_utf16_lossy(&buf[..(n.max(0) as usize / 2).min(128)]);
             with(|a| {
-                a.composing = s;
+                if !result.is_empty() {
+                    if let Some(i) = a.focus.filter(|&i| a.search_open && a.search_enabled[i]) {
+                        a.fields[i].sync_from_all();
+                        a.fields[i].insert(&result);
+                        a.edited();
+                    }
+                }
+                a.composing = comp;
                 a.dirty_search = true;
                 a.place_ime();
             });
-            // Falls through to DefWindowProc: the result arrives as WM_CHAR.
-            return DefWindowProcW(hwnd, msg, wp, LPARAM(lp.0 & !(GCS_COMPSTR.0 as isize)));
+            return LRESULT(0);
         }
         WM_IME_ENDCOMPOSITION => {
             with(|a| {
