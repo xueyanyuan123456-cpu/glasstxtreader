@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 22;
+pub const BUILD: u32 = 23;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -331,6 +331,7 @@ pub struct App {
     pub autoscroll: Option<Autoscroll>,
     pub focus: Option<usize>,
     pub composing: String,
+    pub search_pending: bool,
     pub surrogate: u16,
     pub sidebar_visible: bool,
     pub narrow_sidebar: bool,
@@ -495,6 +496,7 @@ impl App {
             autoscroll: None,
             focus: None,
             composing: String::new(),
+            search_pending: false,
             surrogate: 0,
             sidebar_visible: true,
             narrow_sidebar: false,

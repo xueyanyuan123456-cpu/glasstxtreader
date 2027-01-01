@@ -858,8 +858,9 @@ impl App {
 
     fn edited(&mut self) {
         self.dirty_search = true;
+        self.search_pending = true;
         unsafe {
-            let _ = SetTimer(Some(self.hwnd), TIMER_SEARCH, 300, None);
+            let _ = SetTimer(Some(self.hwnd), TIMER_SEARCH, 500, None);
         }
     }
 
@@ -907,7 +908,16 @@ impl App {
                 self.save_all();
             }
             TIMER_SEARCH => {
+                if !self.composing.is_empty() {
+                    // Never restart the folder search mid-composition;
+                    // wait for the commit, then edited() rearms us.
+                    unsafe {
+                        let _ = SetTimer(Some(self.hwnd), TIMER_SEARCH, 500, None);
+                    }
+                    return;
+                }
                 kill(self.hwnd);
+                self.search_pending = false;
                 if self.search_open {
                     self.run_search();
                     self.schedule_save();
@@ -916,6 +926,11 @@ impl App {
             TIMER_PROGRESS => {
                 if self.job.is_none() && self.folder_loading.is_none() {
                     kill(self.hwnd);
+                }
+                if !self.composing.is_empty() || self.search_pending {
+                    // Typing wins: progress repaints wait until the
+                    // debounce fires and the search really runs.
+                    return;
                 }
                 self.collect_hits();
                 if self.folder_loading.is_some() || !self.search_open {
