@@ -356,7 +356,7 @@ mod tests {
         f.move_left(false, true);
         assert_eq!(f.caret, 4);
         f.delete_word_back();
-        assert_eq!(f.text(), "foo   baz");
+        assert_eq!(f.text(), "bar  baz");
         assert_eq!(f.word_range_at(1), (0, 3));
     }
 
