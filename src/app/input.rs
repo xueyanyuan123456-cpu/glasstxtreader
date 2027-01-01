@@ -837,7 +837,7 @@ impl App {
                 }
                 _ => {}
             }
-            self.dirty_search = true;
+            self.dirty_field = true;
             if edited {
                 self.edited();
             }
@@ -857,7 +857,19 @@ impl App {
     }
 
     fn edited(&mut self) {
-        self.dirty_search = true;
+        // Input and delete share this entry: kill the running
+        // folder search at once so its workers stop eating CPU
+        // and its progress/jump redraws stop queueing ahead of
+        // the field repaint. The debounce rearms a fresh search.
+        if self.settings.search_all_files {
+            self.cancel_search();
+            if self.folder_loading.is_none() {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_PROGRESS);
+                }
+            }
+        }
+        self.dirty_field = true;
         self.search_pending = true;
         unsafe {
             let _ = SetTimer(Some(self.hwnd), TIMER_SEARCH, 500, None);
@@ -1307,7 +1319,7 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             let s = String::from_utf16_lossy(&buf[..(n.max(0) as usize / 2).min(128)]);
             with(|a| {
                 a.composing = s;
-                a.dirty_search = true;
+                a.dirty_field = true;
                 a.place_ime();
             });
             // Falls through to DefWindowProc: the result arrives as WM_CHAR.
@@ -1316,7 +1328,7 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_IME_ENDCOMPOSITION => {
             with(|a| {
                 a.composing.clear();
-                a.dirty_search = true;
+                a.dirty_field = true;
             });
             return DefWindowProcW(hwnd, msg, wp, lp);
         }

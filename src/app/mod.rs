@@ -24,7 +24,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const BUILD: u32 = 23;
+pub const BUILD: u32 = 24;
 pub const WM_APP_MSG: u32 = WM_APP + 1;
 pub const WM_APP_TICK: u32 = WM_APP + 2;
 pub const TIMER_SAVE: usize = 1;
@@ -284,6 +284,7 @@ pub struct App {
     pub dirty_chrome: bool,
     pub dirty_main: bool,
     pub dirty_search: bool,
+    pub dirty_field: bool,
     pub dirty_settings: bool,
     pub device_lost: bool,
     // workers
@@ -455,6 +456,7 @@ impl App {
             dirty_chrome: true,
             dirty_main: true,
             dirty_search: false,
+            dirty_field: false,
             dirty_settings: false,
             device_lost: false,
             tx,
@@ -958,6 +960,11 @@ impl App {
     }
 
     pub fn collect_hits(&mut self) {
+        // Typing wins: hit collection, first-hit jump and the
+        // finished full-page redraw all wait out the debounce.
+        if self.search_pending || !self.composing.is_empty() {
+            return;
+        }
         let Some(job) = self.job.clone() else { return };
         let finished = job.finished();
         for (file, lines) in job.take() {

@@ -69,7 +69,7 @@ impl App {
         if self.width < 2.0 || self.height < 2.0 {
             return;
         }
-        let overlays = self.dirty_search || self.dirty_settings || self.dirty_fav_entry || self.dirty_fav_panel || self.dirty_menu;
+        let overlays = self.dirty_field || self.dirty_search || self.dirty_settings || self.dirty_fav_entry || self.dirty_fav_panel || self.dirty_menu;
         if !self.dirty_main && !overlays && !self.dirty_chrome && !self.dirty_fav {
             self.sync_hover_glass();
             return;
@@ -88,7 +88,11 @@ impl App {
             self.dirty_main = true;
         }
         let mut page_drawn = false;
-        if self.dirty_main {
+        // Typing wins: a queued full-page redraw (search finished,
+        // first-hit jump) waits out the input debounce; the field
+        // repaint below still runs this frame.
+        let defer_main = self.search_open && (self.search_pending || !self.composing.is_empty());
+        if self.dirty_main && !defer_main {
             page_drawn = true;
             self.rebuild_rows();
             self.gfx.paint(&l.scene, || self.draw_scene(&l));
@@ -111,7 +115,10 @@ impl App {
             self.after_page();
         }
         if std::mem::take(&mut self.dirty_search) && self.search_open {
+            self.dirty_field = false;
             self.show_panel(false, None);
+        } else if std::mem::take(&mut self.dirty_field) && self.search_open {
+            self.show_search_fields();
         }
         if std::mem::take(&mut self.dirty_settings) && self.settings_open {
             self.show_panel(true, None);
@@ -833,6 +840,41 @@ impl App {
     fn panel_offset(&self, p: &Panel) -> f32 {
         let s = if self.settings_open { self.settings_scroll } else { self.search_scroll };
         s.min(p.max_scroll)
+    }
+
+    /// Field-only repaint for typing/deleting/composing: redraw
+    /// just the field widgets over the cached panel layer and
+    /// re-present it. No glass shader pass, no header layer, so
+    /// a keystroke never queues behind a whole-panel redraw.
+    /// Falls back to the full panel when the cache does not
+    /// match the current panel geometry or a scroll is running.
+    fn show_search_fields(&mut self) {
+        let p = self.search_panel();
+        let cached_ok = self.panel_cache.borrow()[0]
+            .as_ref()
+            .is_some_and(|l| l.w == p.rect.w as u32 && l.h == p.rect.h as u32);
+        if !cached_ok || self.panel_scrolling(false) {
+            self.show_panel(false, None);
+            return;
+        }
+        let layer = self.cached_layer(0, p.rect.w, p.rect.h);
+        let Some(layer) = layer else { return };
+        self.gfx.over(&layer, || {
+            self.gfx.clip(p.body);
+            for w in p.widgets.iter().skip(p.head).filter(|w| matches!(w.id, Id::Field(_))) {
+                // Opaque base first: the cached layer still holds
+                // the previous keystroke under the 0.96 field fill.
+                self.gfx.fill(w.r, self.s(10.0), rgb(self.theme().card, 1.0));
+                self.draw_widget(w, false);
+            }
+            self.gfx.unclip();
+        });
+        if let Some(s) = &mut self.search_surface {
+            self.device_lost |= !self.gfx.present(s, &layer);
+            if self.drag == super::Drag::None || matches!(self.drag, super::Drag::SearchPanel(..)) {
+                self.gfx.move_to(s, p.rect.x, p.rect.y);
+            }
+        }
     }
 
     fn show_panel(&mut self, settings: bool, animate: Option<()>) {
