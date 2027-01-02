@@ -401,16 +401,24 @@ impl Gfx {
     /// Exponential ease with a given initial velocity, so retargeting
     /// mid-scroll does not jump speed: y = to + (from-to)e^-st + B t e^-st
     /// with B chosen so y'(0) = vel0. Exact slopes at every key.
-    pub fn ease_y_v(&self, s: &Surface, from: f32, to: f32, vel0: f32, speed: f32) {
+    /// (QPC time of the next composed frame, seconds until then).
+    pub fn next_frame(&self) -> Option<(i64, f64)> {
+        let dev = self.device2()?;
+        let st = unsafe { dev.GetFrameStatistics() }.ok()?;
+        if st.timeFrequency <= 0 {
+            return None;
+        }
+        let lead = (st.nextEstimatedFrameTime - st.currentTime) as f64 / st.timeFrequency as f64;
+        (0.0..0.1).contains(&lead).then_some((st.nextEstimatedFrameTime, lead))
+    }
+
+    pub fn ease_y_v(&self, s: &Surface, from: f32, to: f32, vel0: f32, speed: f32, begin: Option<i64>) {
         let Some(dev) = self.device2() else { return };
         let total = 7.0 / speed;
         // Segment <= ~9ms so slow speeds (total 1.17s at speed 6)
         // do not overshoot between coarse cubic keys (build 9).
         let n = ((total / 0.009).ceil() as usize).clamp(32, 192);
         let h = total / n as f32;
-        // Clamp initial velocity so a retarget cannot shoot past
-        // the target and come back (visible artifact at low speed).
-        let vel0 = vel0.clamp(-speed * (to - from).abs() * 1.5, speed * (to - from).abs() * 1.5);
         let b = vel0 - speed * (to - from);
         // Build 10: key values snapped to physical pixels. At low
         // speed the layer moves under a pixel per frame and a
@@ -430,6 +438,9 @@ impl Gfx {
         let run = || -> Result<()> {
             unsafe {
                 let anim = dev.CreateAnimation()?;
+                if let Some(t) = begin {
+                    anim.SetAbsoluteBeginTime(t)?;
+                }
                 for i in 0..n {
                     let (p0, p1, m0, m1) = (vals[i], vals[i + 1], slope(i), slope(i + 1));
                     let c2 = 3.0 * (p1 - p0) / (h * h) - (2.0 * m0 + m1) / h;

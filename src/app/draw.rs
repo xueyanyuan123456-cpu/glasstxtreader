@@ -190,6 +190,9 @@ impl App {
                     menu.rect.w - self.s(16.0), self.s(30.0));
                 Some((r, self.s(9.0)))
             }
+            // Build 26: text fields get no hover block (it flashed
+            // over the text every time the pointer entered).
+            Id::Field(_) => None,
             id => {
                 // Search panel widgets (settings excluded).
                 if self.search_open {
@@ -230,7 +233,11 @@ impl App {
             self.hover_id = id;
             return;
         }
-        self.hover_id = id;
+        // A block that is fading out keeps its label, instead of
+        // turning into an empty slab over the button.
+        if to.is_some() {
+            self.hover_id = id;
+        }
         self.hover_to = to;
         self.hover_radius = radius;
         if !self.settings.anim.enabled {

@@ -179,6 +179,42 @@ impl NativeScroll {
     }
 }
 
+/// Initial velocity a retarget may carry. Against the new direction
+/// it is dropped, and above speed * distance a critically damped
+/// curve overshoots and comes back.
+fn safe_velocity(vel: f32, from: f32, to: f32, speed: f32) -> f32 {
+    let dist = to - from;
+    if vel * dist <= 0.0 {
+        0.0
+    } else {
+        vel.signum() * vel.abs().min(speed * dist.abs())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_velocity;
+
+    #[test]
+    fn retarget_never_rolls_back() {
+        for speed in [6.0f32, 18.0, 60.0] {
+            for vel in [-9000.0f32, -100.0, 0.0, 100.0, 9000.0] {
+                for (from, to) in [(0.0f32, 100.0f32), (500.0, 400.0), (0.0, 3.0)] {
+                    let b = safe_velocity(vel, from, to, speed) - speed * (to - from);
+                    let mut last = from;
+                    for i in 1..=2000 {
+                        let t = i as f32 * 0.001;
+                        let e = (-speed * t).exp();
+                        let pos = to + (from - to) * e + b * t * e;
+                        assert!((pos - last) * (to - from) >= -0.01, "{speed} {vel} {from} {to}");
+                        last = pos;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct Nav {
     back: bool,
     running: bool,
@@ -446,7 +482,9 @@ impl App {
             }
             None => (current, 0.0, current),
         };
-        let to = (target + delta).clamp(0.0, max);
+        // Whole pixels: the hand-back to the main scene then lands on
+        // the same grid as the last animated frame.
+        let to = (target + delta).clamp(0.0, max).round().min(max.floor().max(0.0));
         if (to - from).abs() < 0.5 && self.nscroll.is_some() {
             return true;
         }
@@ -457,8 +495,10 @@ impl App {
         // and below (build 10, was two in build 9), so slow long
         // scrolls stay inside the cache instead of swapping layers
         // mid-flight; a swap is the visible teleport at low speed.
-        let layer_h = (view.h * 7.0).min(max + view.h).max(view.h);
-        let want_top = (to.min(from) - view.h * 3.0).clamp(0.0, (max + view.h - layer_h).max(0.0));
+        let layer_h = (view.h * 5.0).min(max + view.h).max(view.h);
+        // One screen behind, the rest ahead in the scroll direction.
+        let behind = if to >= from { view.h } else { (layer_h - view.h * 2.0 - (from - to)).max(view.h) };
+        let want_top = (to.min(from) - behind).clamp(0.0, (max + view.h - layer_h).max(0.0));
         let reuse = self.nscroll.as_ref().is_some_and(|s| {
             s.key == key && s.view == view
                 && to >= s.layer_top && to + view.h <= s.layer_top + s.layer_h
@@ -482,7 +522,7 @@ impl App {
         } else {
             let top = want_top.floor();
             let height = layer_h.ceil() + 2.0;
-            if height > view.h * 7.0 + 4.0 {
+            if height > view.h * 5.0 + 4.0 || to.min(from) < top || to.max(from) + view.h > top + height {
                 return false;
             }
             let layer = match pane {
@@ -511,28 +551,6 @@ impl App {
             self.gfx.set_opacity(hide, 0.0);
             (back, top, height)
         };
-        // Build 10: layer preparation above took time while the old
-        // animation kept moving on the compositor. Re-sample the
-        // old curve at this instant so the new ease starts where
-        // the picture actually is, not where it was at the notch.
-        if let Some(s) = &self.nscroll {
-            let (pos, v) = s.pos_vel();
-            from = pos;
-            vel = v;
-        }
-        // Retarget the compositor animation with continuous velocity.
-        // Offset space: layer_top - pos, so velocity flips sign.
-        {
-            let pair = match pane {
-                Pane::Page => &self.panes.page,
-                Pane::List => &self.panes.list,
-                Pane::Search => &self.panes.search,
-                Pane::Settings => &self.panes.settings,
-            };
-            if let Some(show) = &pair[front] {
-                self.gfx.ease_y_v(show, layer_top - from, layer_top - to, -vel, speed);
-            }
-        }
         match pane {
             Pane::Page => {
                 self.scroll_y = to;
@@ -545,26 +563,53 @@ impl App {
             Pane::Search => self.search_scroll = to,
             Pane::Settings => self.settings_scroll = to,
         }
-        self.nscroll = Some(NativeScroll {
-            pane, from, to, start: std::time::Instant::now(), speed,
-            vel0: vel, key, front, layer_top, layer_h, view,
-        });
-        self.show_thumb(pane, view, max, from, to, vel, speed);
         if first {
             // Only the first notch redraws the main scene (without
-            // this pane's text/thumb) and the backdrop; continuous
-            // notches above touched nothing but animation properties.
+            // this pane's text/thumb). Done before the clock is read,
+            // so a slow redraw cannot make the ease start in the past.
+            self.nscroll = Some(NativeScroll {
+                pane, from, to: from, start: std::time::Instant::now(), speed,
+                vel0: 0.0, key, front, layer_top, layer_h, view,
+            });
+            if let Some(s) = &mut self.nscroll {
+                s.to = to;
+            }
             self.redraw();
             self.render();
         }
-        self.gfx.commit();
-        // Build 10: the animation zero is the commit instant, when
-        // the compositor takes the curve, not when the notch was
-        // handled (the first notch redraws the main scene first).
-        // Retarget sampling and the formula now share one clock.
-        if let Some(s) = &mut self.nscroll {
-            s.start = std::time::Instant::now();
+        // Build 26: the new curve begins at the next composed frame,
+        // and starts where the old one will be at that same frame.
+        // Sampling "now" stepped the picture back by up to a frame of
+        // travel on every notch.
+        let frame = self.gfx.next_frame();
+        let begin = frame.map(|f| f.0);
+        let start = std::time::Instant::now() + std::time::Duration::from_secs_f64(frame.map_or(0.0, |f| f.1));
+        if !first {
+            if let Some(s) = &self.nscroll {
+                let (pos, v) = s.pos_vel_at(start.saturating_duration_since(s.start).as_secs_f32());
+                from = pos;
+                vel = v;
+            }
         }
+        let vel = safe_velocity(vel, from, to, speed);
+        // Offset space: layer_top - pos, so velocity flips sign.
+        {
+            let pair = match pane {
+                Pane::Page => &self.panes.page,
+                Pane::List => &self.panes.list,
+                Pane::Search => &self.panes.search,
+                Pane::Settings => &self.panes.settings,
+            };
+            if let Some(show) = &pair[front] {
+                self.gfx.ease_y_v(show, layer_top - from, layer_top - to, -vel, speed, begin);
+            }
+        }
+        self.nscroll = Some(NativeScroll {
+            pane, from, to, start, speed,
+            vel0: vel, key, front, layer_top, layer_h, view,
+        });
+        self.show_thumb(pane, view, max, from, to, vel, speed, begin);
+        self.gfx.commit();
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_SCROLL, (7000.0 / speed) as u32 + 30, None);
         }
@@ -653,7 +698,7 @@ impl App {
 
     /// Thumb as its own compositor layer, eased with the same curve
     /// and speed as the scroll layer. Caller commits.
-    fn show_thumb(&mut self, pane: Pane, view: Rect, max: f32, from: f32, to: f32, vel: f32, speed: f32) {
+    fn show_thumb(&mut self, pane: Pane, view: Rect, max: f32, from: f32, to: f32, vel: f32, speed: f32, begin: Option<i64>) {
         let (Some((x, w, th, y_from)), Some((_, _, _, y_to))) =
             (self.thumb_geom(pane, view, max, from), self.thumb_geom(pane, view, max, to))
         else {
@@ -677,7 +722,7 @@ impl App {
         let thumb_vel = vel * travel / dist;
         if let Some(s) = &self.thumb_surface {
             self.gfx.set(s, x, y_from.round(), 1.0);
-            self.gfx.ease_y_v(s, y_from, y_to, thumb_vel, speed);
+            self.gfx.ease_y_v(s, y_from, y_to, thumb_vel, speed, begin);
         }
     }
 
